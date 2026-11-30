@@ -1,8 +1,8 @@
 {
   "name": "agent-remote",
-  "version": "0.1.5-a",
+  "version": "0.1.5-b",
   "license": "Apache-2.0",
-  "displayVersion": "0.1.5a",
+  "displayVersion": "0.1.5-b",
   "type": "module",
   "exports": {
     ".": {

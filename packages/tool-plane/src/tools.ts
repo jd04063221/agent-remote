@@ -450,9 +450,24 @@ export class LocalToolEngine {
       };
     }
 
-    const lines = buf.toString("utf8").split(/\r?\n/);
+    const fullText = buf.toString("utf8");
+    const rawMode = args.raw === true;
+    const hasRange = args.start_line !== undefined || args.end_line !== undefined;
+
+    if (rawMode && !hasRange) {
+      const truncated = truncateUtf8(fullText, MAX_OUTPUT_BYTES);
+      return { ok: true, content: truncated.text };
+    }
+
+    const lines = fullText.split(/\r?\n/);
     const start = Math.max(1, Number(args.start_line ?? 1));
     const end = Math.min(lines.length, Number(args.end_line ?? lines.length));
+    if (rawMode) {
+      const rawSliced = lines.slice(start - 1, end).join("\n");
+      const truncated = truncateUtf8(rawSliced, MAX_OUTPUT_BYTES);
+      return { ok: true, content: truncated.text };
+    }
+
     const sliced = lines
       .slice(start - 1, end)
       .map((line, i) => `${start + i}: ${line}`)

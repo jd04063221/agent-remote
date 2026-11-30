@@ -19,15 +19,99 @@ import {
   PERMISSION_MODES,
   PolicyEngine,
   WorkspaceSandbox,
+  type ApprovalOutcome,
+  type ApprovalRequest,
   type PermissionMode,
+  type PolicyRule,
 } from "@agent-remote/tool-plane";
 import { TailnetDirectClient, type RemoteSessionChannel } from "@agent-remote/transport";
 
-interface JsonRpcReq {
+interface JsonRpcMsg {
   jsonrpc: "2.0";
   id?: string | number;
-  method: string;
+  method?: string;
   params?: Record<string, unknown>;
+  result?: unknown;
+  error?: { code: number; message: string; data?: unknown };
+}
+
+function mapActionToAcpToolKind(action: ApprovalRequest["action"]): string {
+  switch (action) {
+    case "read":
+      return "read";
+    case "search":
+      return "search";
+    case "write":
+      return "edit";
+    case "delete":
+      return "delete";
+    case "command":
+      return "execute";
+    default:
+      return "other";
+  }
+}
+
+/**
+ * Builds standard ACP v1 `session/request_permission` request params from a local PolicyEngine ApprovalRequest.
+ */
+export function buildAcpPermissionRequestParams(
+  sessionId: string,
+  req: ApprovalRequest,
+): Record<string, unknown> {
+  const content: Array<Record<string, unknown>> = [];
+  if (req.diff) {
+    content.push({
+      type: "content",
+      content: { type: "text", text: req.diff },
+    });
+  } else if (req.command) {
+    content.push({
+      type: "content",
+      content: { type: "text", text: `$ ${req.command}` },
+    });
+  }
+
+  return {
+    sessionId,
+    toolCall: {
+      toolCallId: req.id,
+      title: req.summary,
+      kind: mapActionToAcpToolKind(req.action),
+      status: "pending",
+      rawInput: {
+        toolName: req.toolName,
+        target: req.target,
+        ...(req.command ? { command: req.command } : {}),
+      },
+      ...(content.length > 0 ? { content } : {}),
+    },
+    options: [
+      { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+      { optionId: "allow_always", name: "Allow for session", kind: "allow_always" },
+      { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+    ],
+  };
+}
+
+/**
+ * Maps an upstream ACP client's `session/request_permission` JSON-RPC result into a PolicyEngine ApprovalOutcome.
+ */
+export function mapAcpPermissionResponse(result: unknown): ApprovalOutcome {
+  if (!result || typeof result !== "object") {
+    return { approved: false, reason: "Invalid ACP permission response" };
+  }
+  const outcome = (result as { outcome?: { outcome?: string; optionId?: string } }).outcome;
+  if (!outcome || outcome.outcome !== "selected") {
+    return { approved: false, reason: "Permission request cancelled by client" };
+  }
+  if (outcome.optionId === "allow_always") {
+    return { approved: true, scope: "session" };
+  }
+  if (outcome.optionId === "allow_once") {
+    return { approved: true, scope: "once" };
+  }
+  return { approved: false, reason: "Rejected by ACP client" };
 }
 
 /**
@@ -93,6 +177,8 @@ export interface AcpStdioBridgeOptions {
   defaultModel?: string;
   defaultEffort?: ThinkingEffort;
   defaultMode?: PermissionMode;
+  policyRules?: PolicyRule[];
+  version?: string;
   /** Optional factory enabling all 7 drivers (injected by `ar acp` CLI via `@agent-remote/hub-server`). */
   driverFactory?: AcpCustomDriverFactory;
 }
@@ -126,14 +212,46 @@ export async function runAcpStdioBridge(options: AcpStdioBridgeOptions): Promise
     process.stdout.write(JSON.stringify(msg) + "\n");
   };
 
+  let nextClientReqId = 1;
+  const pendingClientRequests = new Map<
+    string,
+    { resolve: (result: unknown) => void; reject: (err: Error) => void }
+  >();
+
+  const requestClient = (method: string, params: Record<string, unknown>): Promise<unknown> => {
+    const id = `ar_srv_${nextClientReqId++}`;
+    return new Promise((resolve, reject) => {
+      pendingClientRequests.set(id, { resolve, reject });
+      writeOut({ jsonrpc: "2.0", id, method, params });
+    });
+  };
+
+  const agentVersion =
+    options.version?.trim() || process.env.AGENT_REMOTE_VERSION?.trim() || "0.1.5-b";
+
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on("line", async (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    let req: JsonRpcReq;
+    let req: JsonRpcMsg;
     try {
-      req = JSON.parse(trimmed) as JsonRpcReq;
+      req = JSON.parse(trimmed) as JsonRpcMsg;
     } catch {
+      return;
+    }
+
+    // Handle responses to server-initiated ACP requests (e.g. `session/request_permission`)
+    if (req.id !== undefined && !req.method) {
+      const key = String(req.id);
+      const pending = pendingClientRequests.get(key);
+      if (pending) {
+        pendingClientRequests.delete(key);
+        if (req.error) {
+          pending.reject(new Error(req.error.message || `ACP client error ${req.error.code}`));
+        } else {
+          pending.resolve(req.result);
+        }
+      }
       return;
     }
 
@@ -144,7 +262,7 @@ export async function runAcpStdioBridge(options: AcpStdioBridgeOptions): Promise
           id: req.id,
           result: {
             protocolVersion: 1,
-            agentInfo: { name: "agent-remote", version: "0.1.0" },
+            agentInfo: { name: "agent-remote", version: agentVersion },
             agentCapabilities: { loadSession: false },
           },
         });
@@ -157,13 +275,30 @@ export async function runAcpStdioBridge(options: AcpStdioBridgeOptions): Promise
         const initialMode: PermissionMode =
           options.defaultMode && (PERMISSION_MODES as readonly string[]).includes(options.defaultMode)
             ? options.defaultMode
-            : "accept-edits";
+            : "default";
         const sandbox = new WorkspaceSandbox({
           workspaceRoot: cwd,
           allowOutsideWorkspace: initialMode === "full-access",
         });
-        const policy = new PolicyEngine({ mode: initialMode });
-        const engine = new LocalToolEngine({ sandbox, policy });
+        const policy = new PolicyEngine({
+          mode: initialMode,
+          rules: options.policyRules,
+        });
+        const engine = new LocalToolEngine({
+          sandbox,
+          policy,
+          onApprovalNeeded: async (approvalReq) => {
+            try {
+              const res = await requestClient(
+                "session/request_permission",
+                buildAcpPermissionRequestParams(localSessionId, approvalReq),
+              );
+              return mapAcpPermissionResponse(res);
+            } catch (err) {
+              return { approved: false, reason: (err as Error).message };
+            }
+          },
+        });
         const mcpHandler = new McpJsonRpcHandler(engine);
 
         let adapter: AcpUnifiedSessionAdapter;
@@ -362,6 +497,10 @@ export async function runAcpStdioBridge(options: AcpStdioBridgeOptions): Promise
   });
 
   rl.on("close", () => {
+    for (const pending of pendingClientRequests.values()) {
+      pending.reject(new Error("ACP stdio stream closed"));
+    }
+    pendingClientRequests.clear();
     for (const s of sessions.values()) s.channel.kill();
     client.close();
   });

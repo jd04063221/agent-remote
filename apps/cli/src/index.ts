@@ -50,7 +50,7 @@ function getCliVersion(): string {
   } catch {
     // fallback below
   }
-  return "0.1.5a";
+  return "0.1.5-b";
 }
 
 function shellQuotePosix(s: string): string {
@@ -289,7 +289,9 @@ async function main(): Promise<void> {
         remoteBin: getFlag("--remote-bin") ?? prof?.remote_bin,
         defaultModel: getFlag("--model") ?? prof?.default_model,
         defaultEffort: (getFlag("--effort") as ThinkingEffort | undefined) ?? prof?.default_effort,
-        defaultMode: getFlag("--mode") as PermissionMode | undefined,
+        defaultMode: (getFlag("--mode") as PermissionMode | undefined) ?? cfg.permissions.default_mode,
+        policyRules: compileConfiguredPermissionRules(cfg.permissions),
+        version: getCliVersion(),
         driverFactory: async (p) => {
           const built = buildSpawnSpecForAgent({
             sessionId: p.sessionId,

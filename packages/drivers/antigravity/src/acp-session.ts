@@ -76,9 +76,12 @@ export class AcpRemoteSession extends EventEmitter {
       protocolVersion: 1,
       clientCapabilities: {
         fs: { readTextFile: true, writeTextFile: true },
-        terminal: true,
+        terminal: false,
       },
-      clientInfo: { name: "agent-remote", version: "0.1.0" },
+      clientInfo: {
+        name: "agent-remote",
+        version: process.env.AGENT_REMOTE_VERSION?.trim() || "0.1.5-b",
+      },
     })) as Record<string, unknown>;
     const caps = res.agentCapabilities as
       | {
@@ -458,6 +461,7 @@ export class AcpRemoteSession extends EventEmitter {
               params.line && params.limit
                 ? Number(params.line) + Number(params.limit) - 1
                 : undefined,
+            raw: true,
           },
           { sessionId: this.localSessionId },
         );

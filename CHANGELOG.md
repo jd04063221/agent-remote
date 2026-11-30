@@ -4,7 +4,7 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.1.5-b] - 2026-11-30
 
 ### 安全加固（Security）
 - **本地 Hub 全链路鉴权与 CSRF / DNS Rebinding 防护**：
@@ -19,7 +19,7 @@
   - 修复 `default` 模式下通过 `dispatch_subagent` 委派子代理绕过人工审批的漏洞：子代理严格继承父线程权限模式并通过父线程审批队列（审批卡展示所属线程、子代理名称及调用参数）。
   - 重写 `auto` 模式只读命令解析器，彻底禁止 Shell 拼接/替换元字符（`;`、`&&`、`||`、`$()`、反引号、重定向）以及 `git branch -D` / 新建分支参数；强化破坏性命令与敏感宿主路径拦截（拦截 `rm -fr /`、`rm -rf ~`、`(sudo ...)`、`~/.ssh`、`id_ed25519`、`/etc/shadow`）。
   - 修复 `WorkspaceSandbox` `.git` 路径校验大小写敏感问题（跨平台拦截 `.GIT/hooks/pre-commit`）；`grep` / `glob` 遵守 `read` deny 规则（不再泄露 `.env` 等禁读文件）；畸形 `deny` 规则改为 fail-closed 而不是静默忽略；联邦 MCP 审批卡展示参数摘要并按参数签名隔离“本会话允许”范围。
-  - 修复 ACP `session/request_permission` 通过序列化 `toolCall` 导致模型可控参数欺骗本地 MCP 识别的问题，改为仅校验结构化工具标识字段。
+  - 修复 ACP `session/request_permission` 通过序列化 `toolCall` 导致模型可控参数欺骗本地 MCP 识别的问题，改为仅校验结构化工具标识字段；同步修正 ACP `initialize` 能力声明（`terminal: false`）、`fs/read_text_file` 返回纯文件原文（不带行号头），并为 `ar acp` 补齐向 Zed/JetBrains 转发原生 `session/request_permission` 审批与真实版本号透传。
   - 消除 Windows `LocalProcessChannel` 经 `cmd.exe` 拼接参数引发的命令注入（全平台 `shell: false`，直接解析 `.cjs`/`.js`/npm `.cmd` shim 交由 `node` 执行或通过环境变量传递给 PowerShell）；将 Claude 恢复历史移出 `--append-system-prompt` CLI 参数改为 stdin JSON 传递；SSH 通道禁止 `-` 开头目标并加 `--`，改由 stdin base64 bootstrap 传输脚本与 Token 避免 `ps` 泄露；`ar node deploy-script` 默认绑定 `127.0.0.1`、严格转义参数并为 `token` 模式自动生成 `0600` 权限 `node.env`；`ar exec` 默认遵循 `config.toml` 的 `default_mode` 与权限规则。
 
 ### 架构与可靠性修复（Fixed）
@@ -174,6 +174,7 @@
 - **多形态前端与共享 SQLite 历史**：提供 Web / Electron 三栏工作台（含分屏对比、审批卡片、Subagent 蓝图编辑）、交互式终端 `ar chat` / `ar threads`、标准 ACP 桥接 `ar acp`、无头执行 `ar exec` 与 `--ephemeral` 远端无痕模式。
 - **零安装 SSH 兜底与配置管理**：支持 SSH / Tailscale SSH 免装节点接入、TOML 配置文件初始化（`ar init`）以及 GitHub Actions CI 与多平台 Release 自动发版流水线。
 
+[0.1.5-b]: https://github.com/jd04063221/agent-remote/compare/v0.1.5a...v0.1.5-b
 [0.1.5]: https://github.com/jd04063221/agent-remote/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/jd04063221/agent-remote/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/jd04063221/agent-remote/compare/v0.1.2...v0.1.3

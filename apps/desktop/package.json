@@ -1,7 +1,7 @@
 {
   "name": "@agent-remote/desktop",
-  "version": "0.1.5-a",
-  "displayVersion": "0.1.5a",
+  "version": "0.1.5-b",
+  "displayVersion": "0.1.5-b",
   "description": "agent-remote multi-agent remote-brain / local-execution desktop workbench",
   "license": "Apache-2.0",
   "author": "agent-remote <noreply@users.noreply.github.com>",
