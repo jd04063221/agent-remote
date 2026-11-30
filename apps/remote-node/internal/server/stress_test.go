@@ -22,7 +22,8 @@ func TestConcurrentSessionsAndReconnectStress(t *testing.T) {
 			Mode:     auth.ModeDevToken,
 			DevToken: "stress-tok",
 		}),
-		MaxSessions: 10,
+		MaxSessions:     10,
+		AllowedBinaries: []string{"cat"},
 	})
 	defer srv.CloseAll()
 

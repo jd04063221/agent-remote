@@ -29,6 +29,7 @@ func main() {
 	envFilePath := flag.String("env-file", os.Getenv("AGENT_REMOTE_ENV_FILE"), "Optional dotenv file loaded at startup (defaults to ~/.config/agent-remote/node.env if present)")
 	maxSessions := flag.Int("max-sessions", 16, "Maximum concurrent remote agent sessions")
 	allowedOriginsFlag := flag.String("allowed-origins", os.Getenv("AGENT_REMOTE_ALLOWED_ORIGINS"), "Comma-separated allowed browser Origin URLs for /v1/ws (empty = reject all browser Origin headers)")
+	allowedBinsFlag := flag.String("allowed-bins", os.Getenv("AGENT_REMOTE_ALLOWED_BINS"), "Comma-separated extra allowed executable names or paths in addition to the 7 built-in agent CLIs")
 	detachedTTL := flag.Duration("detached-session-ttl", 10*time.Minute, "Idle TTL before reaping disconnected remote sessions")
 	flag.Parse()
 
@@ -89,11 +90,23 @@ func main() {
 		}
 	}
 
+	resolvedAllowedBins := strings.TrimSpace(*allowedBinsFlag)
+	if resolvedAllowedBins == "" {
+		resolvedAllowedBins = strings.TrimSpace(os.Getenv("AGENT_REMOTE_ALLOWED_BINS"))
+	}
+	var allowedBins []string
+	for _, b := range strings.Split(resolvedAllowedBins, ",") {
+		if trimmed := strings.TrimSpace(b); trimmed != "" {
+			allowedBins = append(allowedBins, trimmed)
+		}
+	}
+
 	nodeSrv := server.New(server.Config{
 		Auth:               authenticator,
 		MaxSessions:        *maxSessions,
 		WorkBaseDir:        strings.TrimSpace(*workBaseDir),
 		AllowedOrigins:     allowedOrigins,
+		AllowedBinaries:    allowedBins,
 		DetachedSessionTTL: *detachedTTL,
 	})
 

@@ -85,9 +85,10 @@ sudo systemctl enable --now agent-remote-node
 sudo systemctl status agent-remote-node --no-pager
 ```
 
-> **Ubuntu Snap `agy` 特别说明**：
+> **Ubuntu Snap `agy` 与可执行白名单说明**：
 > - `agent-remote-node` 已内置 Snap 自动适配：启动 `/snap/bin/agy` 时会自动避开 Snap 私有 `/tmp`，把每会话临时目录建在宿主机与 Snap 共享的 `$HOME/snap/antigravity-cli/common/ar-sessions`（或 `$HOME/agent-remote-sessions`），也可以通过 `--work-base-dir` 手动指定。
 > - 如果远端 CLI 是通过 `nvm` / `fnm` / `volta` / `pnpm` / `bun` 安装的，Go 节点会自动扫描这些目录并注入子进程 `PATH`。
+> - 服务端默认仅允许启动 7 个内置 Agent CLI（`agy`、`opencode`、`claude`、`codex`、`gemini`、`kiro-cli`、`droid`）；如需启动非标准路径或自定义包装脚本，请在节点启动参数传入 `--allowed-bins /path/to/custom-cli`（逗号分隔）或设置 `AGENT_REMOTE_ALLOWED_BINS`。
 
 ### 2.3 使用 `tailscale serve` 暴露 WSS 端点
 
@@ -178,7 +179,7 @@ sudo systemctl daemon-reload && sudo systemctl restart agent-remote-node
 ### 6.1 远端主机本机自检
 
 ```bash
-# 1. 回环健康检查（预期输出 {"ok":true,"version":"0.1.5-b"}）
+# 1. 回环健康检查（预期输出 {"ok":true,"version":"0.1.5-c"}）
 curl -s http://127.0.0.1:19420/healthz && echo
 
 # 2. 经 Tailscale Serve 代理的 HTTPS 健康检查

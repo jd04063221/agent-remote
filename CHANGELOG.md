@@ -4,6 +4,22 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [0.1.5-c] - 2026-11-30
+
+### 安全加固（Security）
+- **Go 远端节点服务端可执行文件白名单（彻底消除远端命令注入与路径注入）**：
+  - `agent-remote-node` 的 `spawn_session` 与 `catalog_req` 不再接受客户端传入任意可执行路径，改为服务端白名单校验：默认仅允许启动 7 个内置 Coding Agent CLI（`agy`、`opencode`、`claude`、`codex`、`gemini`、`kiro-cli`、`droid`）及其服务端解析路径，并新增 `--allowed-bins` / `AGENT_REMOTE_ALLOWED_BINS` 启动参数供管理员显式授权自定义可执行路径；非白名单命令（如 `/bin/sh`）直接拒绝并返回 `disallowed_command`。
+  - 同步收紧 `ResolveBinary`（拦截 `..` 与控制字符并校验 `filepath.Rel` 边界）、`resolveWorkBaseDir`（仅使用常量 Snap 包映射）与 `mcpbridge` 响应头（强制 `Content-Type: application/json; charset=utf-8` + `X-Content-Type-Options: nosniff`），并修复 `pubkey.go` 公钥指纹命名与无符号整数字段比较。
+- **Web 前端同源 API 路径段强编码（消除 `js/request-forgery` 告警）**：
+  - `apps/web` 的 `api()` 辅助函数重构为严格分段模式 `api(segments, init)`，所有请求统一强制以 `/api/` 常量前缀拼装并对每个路径段执行 `encodeURIComponent`，杜绝动态 ID 或用户输入导致的前端请求路径穿越与伪造。
+- **SSH 通道与本地 HTTP MCP 纵深加固**：
+  - 修复 `packages/transport/src/ssh-channel.ts` 临时文件写入命令在双引号内使用单引号转义的问题，改为单引号包裹路径段防止 `$` / 反引号展开。
+  - 修复 `packages/tool-plane/src/http-mcp-server.ts` 转发请求头构造潜在原型污染风险（改用 `Object.create(null)` 并显式过滤 `__proto__` / `constructor` / `prototype`）。
+
+### 文档与测试（Docs & Tests）
+- 补充 Go 远端节点非白名单命令拦截回归测试与跨机模拟 `--allowed-bins` 集成测试。
+- 同步更新 `SECURITY.md` 与 `docs/tailscale-deploy.md` 中的服务端可执行文件白名单与 `--allowed-bins` 说明。
+
 ## [0.1.5-b] - 2026-11-30
 
 ### 安全加固（Security）
@@ -179,6 +195,7 @@
 - **多形态前端与共享 SQLite 历史**：提供 Web / Electron 三栏工作台（含分屏对比、审批卡片、Subagent 蓝图编辑）、交互式终端 `ar chat` / `ar threads`、标准 ACP 桥接 `ar acp`、无头执行 `ar exec` 与 `--ephemeral` 远端无痕模式。
 - **零安装 SSH 兜底与配置管理**：支持 SSH / Tailscale SSH 免装节点接入、TOML 配置文件初始化（`ar init`）以及 GitHub Actions CI 与多平台 Release 自动发版流水线。
 
+[0.1.5-c]: https://github.com/jd04063221/agent-remote/compare/v0.1.5-b...v0.1.5-c
 [0.1.5-b]: https://github.com/jd04063221/agent-remote/compare/v0.1.5a...v0.1.5-b
 [0.1.5]: https://github.com/jd04063221/agent-remote/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/jd04063221/agent-remote/compare/v0.1.3...v0.1.4

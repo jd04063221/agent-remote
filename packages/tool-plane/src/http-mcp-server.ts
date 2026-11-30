@@ -99,9 +99,17 @@ export class LocalHttpMcpServer {
       }
       const body = Buffer.concat(chunks).toString("utf8");
 
-      const headers: Record<string, string> = {};
+      const headers: Record<string, string> = Object.create(null) as Record<string, string>;
       for (const [k, v] of Object.entries(req.headers)) {
-        if (k.toLowerCase() === "authorization") continue;
+        const lower = k.toLowerCase();
+        if (
+          lower === "authorization" ||
+          lower === "__proto__" ||
+          lower === "constructor" ||
+          lower === "prototype"
+        ) {
+          continue;
+        }
         if (typeof v === "string") headers[k] = v;
       }
 

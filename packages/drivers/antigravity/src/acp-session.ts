@@ -80,7 +80,7 @@ export class AcpRemoteSession extends EventEmitter {
       },
       clientInfo: {
         name: "agent-remote",
-        version: process.env.AGENT_REMOTE_VERSION?.trim() || "0.1.5-b",
+        version: process.env.AGENT_REMOTE_VERSION?.trim() || "0.1.5-c",
       },
     })) as Record<string, unknown>;
     const caps = res.agentCapabilities as

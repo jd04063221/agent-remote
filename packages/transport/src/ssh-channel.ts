@@ -134,9 +134,9 @@ export function buildSshRemoteWrapperCommand(params: {
     const b64 = Buffer.from(replacePlaceholders(rawContent), "utf8").toString("base64");
     const dir = cleanRel.includes("/") ? cleanRel.slice(0, cleanRel.lastIndexOf("/")) : "";
     if (dir) {
-      lines.push(`mkdir -p "$WORKDIR/${shellEscape(dir)}"`);
+      lines.push(`mkdir -p "$WORKDIR"/'${shellEscape(dir)}'`);
     }
-    lines.push(`printf '%s' '${b64}' | base64 -d > "$WORKDIR/${shellEscape(cleanRel)}"`);
+    lines.push(`printf '%s' '${b64}' | base64 -d > "$WORKDIR"/'${shellEscape(cleanRel)}'`);
   }
 
   for (const [k, v] of Object.entries(params.spec.env ?? {})) {

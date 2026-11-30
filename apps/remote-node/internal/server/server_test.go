@@ -24,7 +24,8 @@ func TestWSSAuthProbeSpawnMcpAndReconnectReplay(t *testing.T) {
 			Mode:     auth.ModeDevToken,
 			DevToken: "secret-test-token",
 		}),
-		MaxSessions: 4,
+		MaxSessions:     4,
+		AllowedBinaries: []string{"cat"},
 	})
 	defer srv.CloseAll()
 
@@ -201,6 +202,7 @@ func TestOriginRejectionSessionOwnershipAndDetachedReaper(t *testing.T) {
 			Mode: auth.ModeTailscaleServe,
 		}),
 		MaxSessions:        4,
+		AllowedBinaries:    []string{"cat"},
 		DetachedSessionTTL: 120 * time.Millisecond,
 	})
 	defer srv.CloseAll()
@@ -237,6 +239,28 @@ func TestOriginRejectionSessionOwnershipAndDetachedReaper(t *testing.T) {
 	}
 	defer wsBob.Close()
 	_ = wsBob.ReadJSON(&hello)
+
+	// 1b. Arbitrary non-allowlisted commands (e.g. /bin/sh) must be rejected with disallowed_command
+	if err := wsAlice.WriteJSON(protocol.Frame{
+		Ch:   0,
+		ID:   "spawn-disallowed",
+		Type: protocol.TypeSpawnSession,
+		Payload: protocol.MustMarshalPayload(protocol.SpawnSessionPayload{
+			SessionID: "alice-evil-1",
+			Agent:     "antigravity",
+			Command:   "/bin/sh",
+			Args:      []string{"-c", "id"},
+		}),
+	}); err != nil {
+		t.Fatalf("alice disallowed spawn write: %v", err)
+	}
+	var disallowedFrame protocol.Frame
+	if err := wsAlice.ReadJSON(&disallowedFrame); err != nil || disallowedFrame.Type != protocol.TypeError {
+		t.Fatalf("expected error frame for disallowed command, got %+v err=%v", disallowedFrame, err)
+	}
+	if !strings.Contains(string(disallowedFrame.Payload), "disallowed_command") {
+		t.Fatalf("expected disallowed_command error code, got %s", string(disallowedFrame.Payload))
+	}
 
 	if err := wsAlice.WriteJSON(protocol.Frame{
 		Ch:   0,

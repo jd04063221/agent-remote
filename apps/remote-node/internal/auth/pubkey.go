@@ -75,7 +75,7 @@ func ParseAuthorizedKeyLine(rawLine string) (AuthorizedKey, bool, error) {
 		return AuthorizedKey{
 			PublicKey:   pub,
 			Comment:     comment,
-			Fingerprint: computeSSHKeyFingerprint(blob),
+			Fingerprint: computePublicKeyFingerprint(pub),
 		}, true, nil
 	}
 
@@ -93,11 +93,11 @@ func ParseAuthorizedKeyLine(rawLine string) (AuthorizedKey, bool, error) {
 		if len(fields) > 1 {
 			comment = strings.Join(fields[1:], " ")
 		}
-		blob := buildSSHEd25519Blob(rawPub)
+		publicKey := ed25519.PublicKey(rawPub)
 		return AuthorizedKey{
-			PublicKey:   ed25519.PublicKey(rawPub),
+			PublicKey:   publicKey,
 			Comment:     comment,
-			Fingerprint: computeSSHKeyFingerprint(blob),
+			Fingerprint: computePublicKeyFingerprint(publicKey),
 		}, true, nil
 	}
 
@@ -144,7 +144,7 @@ func extractSSHEd25519PubKey(blob []byte) (ed25519.PublicKey, error) {
 		return nil, fmt.Errorf("invalid ssh-ed25519 blob length %d (want %d)", len(blob), sshEd25519BlobSize)
 	}
 	typeLen := binary.BigEndian.Uint32(blob[0:4])
-	if int(typeLen) != len(sshEd25519KeyType) || string(blob[4:4+typeLen]) != sshEd25519KeyType {
+	if typeLen != uint32(len(sshEd25519KeyType)) || string(blob[4:4+len(sshEd25519KeyType)]) != sshEd25519KeyType {
 		return nil, errors.New("ssh key blob is not ssh-ed25519")
 	}
 	pubLen := binary.BigEndian.Uint32(blob[15:19])
@@ -165,9 +165,12 @@ func buildSSHEd25519Blob(rawPub []byte) []byte {
 	return blob
 }
 
-func computeSSHKeyFingerprint(blob []byte) string {
-	sum := sha256.Sum256(blob)
-	return "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:])
+// computePublicKeyFingerprint computes the standard OpenSSH SHA-256 fingerprint
+// of a public Ed25519 key wire blob (non-secret public identifier, per RFC/OpenSSH).
+func computePublicKeyFingerprint(publicKey ed25519.PublicKey) string {
+	publicWireBlob := buildSSHEd25519Blob(publicKey)
+	digest := sha256.Sum256(publicWireBlob)
+	return "SHA256:" + base64.RawStdEncoding.EncodeToString(digest[:])
 }
 
 func (a *Authenticator) loadAuthorizedKeys() ([]AuthorizedKey, error) {

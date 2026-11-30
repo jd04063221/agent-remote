@@ -47,8 +47,12 @@ class ApiError extends Error {
   }
 }
 
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
+async function api<T>(segments: readonly string[], init?: RequestInit): Promise<T> {
+  if (segments.length === 0 || segments.some((s) => !s)) {
+    throw new Error("Invalid API endpoint");
+  }
+  const encodedPath = segments.map((s) => encodeURIComponent(s)).join("/");
+  const res = await fetch(`/api/${encodedPath}`, {
     credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
     ...init,
@@ -215,7 +219,7 @@ export function App() {
 
   const refreshState = useCallback(async () => {
     try {
-      const snap = await api<HubStateSnapshot>("/api/state");
+      const snap = await api<HubStateSnapshot>(["state"]);
       setAuthRequired(false);
       applyStateSnapshot(snap);
     } catch (err) {
@@ -229,7 +233,7 @@ export function App() {
     e.preventDefault();
     setAuthError(null);
     try {
-      await api<{ ok: boolean }>("/api/auth/session", {
+      await api<{ ok: boolean }>(["auth", "session"], {
         method: "POST",
         body: JSON.stringify({ token: hubTokenInput.trim() }),
       });
@@ -403,7 +407,7 @@ export function App() {
   // Load events & diff when active or compare thread changes
   useEffect(() => {
     if (!activeThreadId) return;
-    void api<{ events: ThreadEvent[] }>(`/api/threads/${activeThreadId}`).then((d) => {
+    void api<{ events: ThreadEvent[] }>(["threads", activeThreadId]).then((d) => {
       setEventsByThread((prev) => ({ ...prev, [activeThreadId]: d.events }));
     });
     void refreshDiff(activeThreadId);
@@ -411,7 +415,7 @@ export function App() {
 
   useEffect(() => {
     if (!compareThreadId) return;
-    void api<{ events: ThreadEvent[] }>(`/api/threads/${compareThreadId}`).then((d) => {
+    void api<{ events: ThreadEvent[] }>(["threads", compareThreadId]).then((d) => {
       setEventsByThread((prev) => ({ ...prev, [compareThreadId]: d.events }));
     });
   }, [compareThreadId]);
@@ -541,7 +545,7 @@ export function App() {
   const refreshDiff = async (tid: string) => {
     try {
       const d = await api<{ files: Array<{ status: string; path: string }>; diff: string }>(
-        `/api/threads/${tid}/diff`,
+        ["threads", tid, "diff"],
       );
       setDiffState(d);
     } catch {
@@ -555,7 +559,7 @@ export function App() {
     const text = promptText;
     setPromptText("");
     try {
-      await api(`/api/threads/${activeThread.id}/prompt`, {
+      await api(["threads", activeThread.id, "prompt"], {
         method: "POST",
         body: JSON.stringify({
           prompt: text,
@@ -577,7 +581,7 @@ export function App() {
     setCancellingThreads((prev) => ({ ...prev, [threadId]: true }));
     try {
       const r = await api<{ ok: boolean; state?: HubStateSnapshot }>(
-        `/api/threads/${encodeURIComponent(threadId)}/cancel`,
+        ["threads", threadId, "cancel"],
         { method: "POST" },
       );
       if (r.state) applyStateSnapshot(r.state);
@@ -589,7 +593,7 @@ export function App() {
 
   const handleApproval = async (id: string, approved: boolean, scope: "once" | "session" = "once") => {
     try {
-      await api(`/api/approvals/${id}`, {
+      await api(["approvals", id], {
         method: "POST",
         body: JSON.stringify(
           approved ? { approved: true, scope } : { approved: false, reason: t("approval.rejectedReason") },
@@ -625,7 +629,7 @@ export function App() {
         privateKeyPem: string;
         publicKey: string;
         fingerprint: string;
-      }>("/api/auth/keygen", {
+      }>(["auth", "keygen"], {
         method: "POST",
         body: JSON.stringify({
           type: "ed25519",
@@ -652,7 +656,7 @@ export function App() {
         privateKeyPem: string;
         publicKey: string;
         fingerprint: string;
-      }>("/api/auth/keygen", {
+      }>(["auth", "keygen"], {
         method: "POST",
         body: JSON.stringify({
           type: "ed25519",
@@ -673,7 +677,7 @@ export function App() {
 
   const handleGenerateApiKey = async () => {
     try {
-      const res = await api<{ ok: boolean; token: string }>("/api/auth/keygen", {
+      const res = await api<{ ok: boolean; token: string }>(["auth", "keygen"], {
         method: "POST",
         body: JSON.stringify({ type: "token" }),
       });
@@ -757,7 +761,7 @@ export function App() {
     setConnectingHosts((prev) => ({ ...prev, [hostId]: true }));
     try {
       const r = await api<{ ok: boolean; state?: HubStateSnapshot }>(
-        `/api/hosts/${encodeURIComponent(hostId)}/probe`,
+        ["hosts", hostId, "probe"],
         { method: "POST" },
       );
       if (r.state) applyStateSnapshot(r.state);
@@ -774,7 +778,7 @@ export function App() {
   const handleDeleteHost = async (h: HostState) => {
     try {
       const r = await api<{ ok: boolean; state?: HubStateSnapshot }>(
-        `/api/hosts/${encodeURIComponent(h.id)}`,
+        ["hosts", h.id],
         { method: "DELETE" },
       );
       if (r.state) applyStateSnapshot(r.state);
@@ -790,7 +794,7 @@ export function App() {
   const handleDeleteProfile = async (p: ProfileState) => {
     try {
       const r = await api<{ ok: boolean; state?: HubStateSnapshot }>(
-        `/api/profiles/${encodeURIComponent(p.id)}`,
+        ["profiles", p.id],
         { method: "DELETE" },
       );
       if (r.state) applyStateSnapshot(r.state);
@@ -806,7 +810,7 @@ export function App() {
   const handleDeleteThread = async (threadId: string, title: string) => {
     try {
       const r = await api<{ ok: boolean; state?: HubStateSnapshot }>(
-        `/api/threads/${encodeURIComponent(threadId)}`,
+        ["threads", threadId],
         { method: "DELETE" },
       );
       if (r.state) applyStateSnapshot(r.state);
@@ -1130,7 +1134,7 @@ export function App() {
                           onClick={async () => {
                             try {
                               const r = await api<{ snapshot: CatalogSnapshot }>(
-                                `/api/profiles/${encodeURIComponent(p.id)}/refresh-models`,
+                                ["profiles", p.id, "refresh-models"],
                                 { method: "POST" },
                               );
                               notify(
@@ -1923,7 +1927,7 @@ export function App() {
                   className="btn primary sm"
                   onClick={async () => {
                     try {
-                      const r = await api<{ sha: string }>(`/api/threads/${activeThreadId}/commit`, {
+                      const r = await api<{ sha: string }>(["threads", activeThreadId, "commit"], {
                         method: "POST",
                         body: JSON.stringify({ message: commitMsg || t("inspector.defaultCommitMsg") }),
                       });
@@ -1962,7 +1966,7 @@ export function App() {
                   className="btn ghost xs"
                   onClick={async () => {
                     try {
-                      await api(`/api/profiles/${activeProfile.id}/refresh-quota`, { method: "POST" });
+                      await api(["profiles", activeProfile.id, "refresh-quota"], { method: "POST" });
                       notify(t("toast.checkedQuota", { name: activeProfile.name }));
                     } catch (e) {
                       notify(t("toast.quotaFailed", { msg: (e as Error).message }));
@@ -2291,7 +2295,7 @@ export function App() {
                   }
                   const hostName = hostDraft.name.trim() || hostId;
                   try {
-                    const r = await api<{ ok: boolean; state?: HubStateSnapshot }>("/api/hosts", {
+                    const r = await api<{ ok: boolean; state?: HubStateSnapshot }>(["hosts"], {
                       method: "POST",
                       body: JSON.stringify({
                         id: hostId,
@@ -2434,7 +2438,7 @@ export function App() {
                   if (!profId || !targetHostId) return notify(t("toast.profileIdRequired"));
                   const profName = profileDraft.name.trim() || profId;
                   try {
-                    const r = await api<{ ok: boolean; state?: HubStateSnapshot }>("/api/profiles", {
+                    const r = await api<{ ok: boolean; state?: HubStateSnapshot }>(["profiles"], {
                       method: "POST",
                       body: JSON.stringify({
                         ...profileDraft,
@@ -2527,7 +2531,7 @@ export function App() {
                 onClick={async () => {
                   const prof = state.profiles.find((p) => p.id === threadDraft.profileId);
                   if (!prof) return notify(t("toast.selectProfileFirst"));
-                  const r = await api<{ thread: HubStateSnapshot["threads"][number] }>("/api/threads", {
+                  const r = await api<{ thread: HubStateSnapshot["threads"][number] }>(["threads"], {
                     method: "POST",
                     body: JSON.stringify({
                       title: threadDraft.title || t("modal.thread.defaultTitle"),
@@ -2692,7 +2696,7 @@ export function App() {
                 <button
                   className="btn danger"
                   onClick={async () => {
-                    await api(`/api/subagents/${encodeURIComponent(blueprintDraft.name)}`, { method: "DELETE" });
+                    await api(["subagents", blueprintDraft.name], { method: "DELETE" });
                     setModal(null);
                     notify(t("toast.deletedSubagent", { name: blueprintDraft.name }));
                   }}
@@ -2706,7 +2710,7 @@ export function App() {
                 onClick={async () => {
                   if (!blueprintDraft.name.trim()) return notify(t("toast.subagentNameRequired"));
                   const prof = state.profiles.find((p) => p.id === blueprintDraft.defaultProfileId);
-                  await api("/api/subagents", {
+                  await api(["subagents"], {
                     method: "POST",
                     body: JSON.stringify({
                       name: blueprintDraft.name.trim(),

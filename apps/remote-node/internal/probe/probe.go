@@ -127,6 +127,9 @@ func AugmentedPath(currentPath string) string {
 // ResolveBinary locates a CLI binary via PATH and ExtraSearchPaths.
 // On Windows, also checks .exe, .cmd, .bat, and .ps1 extensions when no extension is specified.
 func ResolveBinary(bin string) (string, error) {
+	if bin == "" || bin == "." || bin == ".." || strings.Contains(bin, "..") || strings.ContainsAny(bin, "\x00\r\n") {
+		return "", exec.ErrNotFound
+	}
 	if p, err := exec.LookPath(bin); err == nil {
 		return p, nil
 	}
@@ -138,14 +141,92 @@ func ResolveBinary(bin string) (string, error) {
 		names = []string{bin + ".exe", bin + ".cmd", bin + ".bat", bin + ".ps1", bin}
 	}
 	for _, dir := range ExtraSearchPaths() {
+		cleanDir := filepath.Clean(dir)
 		for _, name := range names {
-			full := filepath.Join(dir, name)
+			full := filepath.Join(cleanDir, name)
+			rel, relErr := filepath.Rel(cleanDir, full)
+			if relErr != nil || strings.HasPrefix(rel, "..") {
+				continue
+			}
 			if info, err := os.Stat(full); err == nil && !info.IsDir() {
 				return full, nil
 			}
 		}
 	}
 	return "", exec.ErrNotFound
+}
+
+// BuildAllowedBinaries resolves the 7 built-in coding agent CLIs plus any server-configured
+// extra binary names or paths (--allowed-bins) into a server-owned allowlist map.
+// WebSocket clients can only launch commands present in this server-owned map.
+func BuildAllowedBinaries(extraAllowed []string) map[string]string {
+	allowed := make(map[string]string, len(defaultAgents)*2+len(extraAllowed)*2)
+
+	register := func(entry string) {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" || strings.ContainsAny(trimmed, "\x00\r\n") {
+			return
+		}
+		if resolved, err := ResolveBinary(trimmed); err == nil {
+			cleanResolved := filepath.Clean(resolved)
+			allowed[trimmed] = cleanResolved
+			allowed[cleanResolved] = cleanResolved
+			return
+		}
+		clean := filepath.Clean(trimmed)
+		if filepath.IsAbs(clean) {
+			allowed[trimmed] = clean
+			allowed[clean] = clean
+		} else {
+			allowed[trimmed] = trimmed
+		}
+	}
+
+	for _, ka := range defaultAgents {
+		register(ka.binary)
+	}
+	for _, extra := range extraAllowed {
+		register(extra)
+	}
+	return allowed
+}
+
+func resolveBuiltinConstant(name string) string {
+	if resolved, err := ResolveBinary(name); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return name
+}
+
+// ResolveAllowedBinary validates a client-requested command against the server-owned allowlist
+// and returns ONLY a server-owned executable path (never the untrusted client string).
+func ResolveAllowedBinary(requested string, allowedBins map[string]string) (string, bool) {
+	key := strings.TrimSpace(requested)
+	if key == "" {
+		return "", false
+	}
+	if serverPath, ok := allowedBins[key]; ok {
+		return serverPath, true
+	}
+	// Allow the 7 built-in agent CLIs via compile-time constant literals even if installed after node startup.
+	switch key {
+	case "agy":
+		return resolveBuiltinConstant("agy"), true
+	case "opencode":
+		return resolveBuiltinConstant("opencode"), true
+	case "claude":
+		return resolveBuiltinConstant("claude"), true
+	case "codex":
+		return resolveBuiltinConstant("codex"), true
+	case "gemini":
+		return resolveBuiltinConstant("gemini"), true
+	case "kiro-cli":
+		return resolveBuiltinConstant("kiro-cli"), true
+	case "droid":
+		return resolveBuiltinConstant("droid"), true
+	default:
+		return "", false
+	}
 }
 
 func RunHostProbe(ctx context.Context, activeSessions, maxSessions int) protocol.ProbeResPayload {
@@ -181,26 +262,20 @@ func RunHostProbe(ctx context.Context, activeSessions, maxSessions int) protocol
 	}
 }
 
-func DiscoverCatalog(ctx context.Context, req protocol.CatalogReqPayload) protocol.CatalogResPayload {
+func DiscoverCatalog(ctx context.Context, req protocol.CatalogReqPayload, allowedBins map[string]string) protocol.CatalogResPayload {
 	res := protocol.CatalogResPayload{Agent: req.Agent}
-	bin := req.Binary
+	var defaultBin string
 	var args []string
 
 	switch req.Agent {
 	case "antigravity":
-		if bin == "" {
-			bin = "agy"
-		}
+		defaultBin = "agy"
 		args = []string{"models"}
 	case "kiro":
-		if bin == "" {
-			bin = "kiro-cli"
-		}
+		defaultBin = "kiro-cli"
 		args = []string{"chat", "--list-models"}
 	case "opencode":
-		if bin == "" {
-			bin = "opencode"
-		}
+		defaultBin = "opencode"
 		args = []string{"models"}
 	case "factory-droid":
 		home, _ := os.UserHomeDir()
@@ -217,18 +292,26 @@ func DiscoverCatalog(ctx context.Context, req protocol.CatalogReqPayload) protoc
 		return res
 	}
 
-	if strings.ContainsAny(bin, "\x00\r\n") || strings.Contains(bin, "..") {
-		res.Error = "invalid binary path"
-		return res
+	var resolvedBin string
+	var ok bool
+	if strings.TrimSpace(req.Binary) != "" {
+		resolvedBin, ok = ResolveAllowedBinary(req.Binary, allowedBins)
+		if !ok {
+			res.Error = "requested binary is not in allowed agent binaries (configure --allowed-bins on agent-remote-node)"
+			return res
+		}
+	} else {
+		resolvedBin, ok = ResolveAllowedBinary(defaultBin, allowedBins)
+		if !ok {
+			res.Error = "default agent binary unavailable"
+			return res
+		}
 	}
 
 	tctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
-	if resolved, err := ResolveBinary(bin); err == nil {
-		bin = resolved
-	}
-	cmd := exec.CommandContext(tctx, bin, args...)
+	cmd := exec.CommandContext(tctx, resolvedBin, args...)
 	out, err := cmd.CombinedOutput()
 	res.RawOutput = string(out)
 	if err != nil {

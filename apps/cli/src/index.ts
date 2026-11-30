@@ -50,7 +50,7 @@ function getCliVersion(): string {
   } catch {
     // fallback below
   }
-  return "0.1.5-b";
+  return "0.1.5-c";
 }
 
 function shellQuotePosix(s: string): string {

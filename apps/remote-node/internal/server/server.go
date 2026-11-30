@@ -26,13 +26,14 @@ import (
 	"github.com/jd04063221/agent-remote/apps/remote-node/internal/ringbuf"
 )
 
-const NodeVersion = "0.1.5-b"
+const NodeVersion = "0.1.5-c"
 
 type Config struct {
 	Auth               *auth.Authenticator
 	MaxSessions        int
 	WorkBaseDir        string
 	AllowedOrigins     map[string]struct{}
+	AllowedBinaries    []string
 	DetachedSessionTTL time.Duration
 }
 
@@ -111,8 +112,9 @@ func (s *managedSession) cleanup() {
 }
 
 type Server struct {
-	cfg      Config
-	upgrader websocket.Upgrader
+	cfg         Config
+	allowedBins map[string]string
+	upgrader    websocket.Upgrader
 
 	mu         sync.Mutex
 	nextCh     int
@@ -136,7 +138,8 @@ func New(cfg Config) *Server {
 		}
 	}
 	s := &Server{
-		cfg: cfg,
+		cfg:         cfg,
+		allowedBins: probe.BuildAllowedBinaries(cfg.AllowedBinaries),
 		upgrader: websocket.Upgrader{
 			// Reject cross-origin browser WebSocket connections by default: native
 			// TailnetDirectClient / CLI clients do not send an Origin header.
@@ -323,7 +326,7 @@ func (s *Server) dispatch(ctx context.Context, conn *activeConn, frame protocol.
 			return
 		}
 		s.runAsync(conn, func() {
-			res := probe.DiscoverCatalog(ctx, req)
+			res := probe.DiscoverCatalog(ctx, req, s.allowedBins)
 			_ = conn.Send(protocol.Frame{
 				Ch:      0,
 				ID:      frame.ID,
@@ -412,6 +415,12 @@ func (s *Server) handleSpawn(conn *activeConn, reqID string, req protocol.SpawnS
 		return
 	}
 
+	resolvedCmd, allowed := probe.ResolveAllowedBinary(req.Command, s.allowedBins)
+	if !allowed {
+		sendErr(conn, 0, reqID, "disallowed_command", "command is not in allowed agent binaries (configure --allowed-bins on agent-remote-node)")
+		return
+	}
+
 	s.mu.Lock()
 	if _, exists := s.sessions[req.SessionID]; exists {
 		s.mu.Unlock()
@@ -426,11 +435,6 @@ func (s *Server) handleSpawn(conn *activeConn, reqID string, req protocol.SpawnS
 	ch := s.nextCh
 	s.nextCh++
 	s.mu.Unlock()
-
-	resolvedCmd := req.Command
-	if p, err := probe.ResolveBinary(req.Command); err == nil {
-		resolvedCmd = p
-	}
 
 	workBase, err := resolveWorkBaseDir(s.cfg.WorkBaseDir, resolvedCmd, req.Agent)
 	if err != nil {
@@ -774,19 +778,6 @@ var knownSnapPackageByBinary = map[string]string{
 	"agy": "antigravity-cli",
 }
 
-func isSafeSnapPkgName(name string) bool {
-	if name == "" || name == "." || name == ".." {
-		return false
-	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
-			return false
-		}
-	}
-	return true
-}
-
 // isSnapBinary detects whether a resolved executable path belongs to an Ubuntu Snap package
 // (which runs inside a private /tmp mount namespace and cannot access host /tmp).
 func isSnapBinary(resolvedPath string) bool {
@@ -835,26 +826,17 @@ func resolveWorkBaseDir(configuredBase, resolvedCmd, agent string) (string, erro
 	}
 
 	baseName := filepath.Base(resolvedCmd)
-	snapCandidates := make([]string, 0, 3)
+	snapCandidates := make([]string, 0, 2)
 	if pkg, ok := knownSnapPackageByBinary[baseName]; ok {
 		snapCandidates = append(snapCandidates, pkg)
 	}
-	if agent == "antigravity" {
+	if agent == "antigravity" && (len(snapCandidates) == 0 || snapCandidates[0] != "antigravity-cli") {
 		snapCandidates = append(snapCandidates, "antigravity-cli")
-	}
-	if isSafeSnapPkgName(baseName) {
-		snapCandidates = append(snapCandidates, baseName)
 	}
 
 	snapRoot := filepath.Join(home, "snap")
 	for _, pkg := range snapCandidates {
-		if !isSafeSnapPkgName(pkg) {
-			continue
-		}
 		commonDir := filepath.Join(snapRoot, pkg, "common")
-		if relCheck, relErr := filepath.Rel(snapRoot, commonDir); relErr != nil || strings.HasPrefix(relCheck, "..") {
-			continue
-		}
 		if info, err := os.Stat(commonDir); err == nil && info.IsDir() {
 			dir := filepath.Join(commonDir, "ar-sessions")
 			if err := os.MkdirAll(dir, 0o700); err == nil {

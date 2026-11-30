@@ -159,13 +159,11 @@ func (b *Bridge) handleMCP(w http.ResponseWriter, r *http.Request) {
 		}
 		for k, v := range res.Headers {
 			switch strings.ToLower(strings.TrimSpace(k)) {
-			case "content-type", "allow", "mcp-session-id", "cache-control":
+			case "allow", "mcp-session-id", "cache-control":
 				w.Header().Set(k, v)
 			}
 		}
-		if w.Header().Get("Content-Type") == "" {
-			w.Header().Set("Content-Type", "application/json")
-		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		status := res.Status
 		if status == 0 {

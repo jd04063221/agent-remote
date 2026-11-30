@@ -234,11 +234,22 @@ describe("Cross-host end-to-end simulation: Remote Tailnet agy -> Local OpenCode
     fs.writeFileSync(path.join(tmpDir, "README.md"), "# Demo\nLOCAL_PROJECT_MARKER\n");
     fs.mkdirSync(path.join(tmpDir, "src"), { recursive: true });
     fs.writeFileSync(path.join(tmpDir, "src", "secret.ts"), "export const SECRET = 'ALPHA_999';\n");
+    const remoteAgyBin = path.join(tmpDir, "fake-remote-agy.cjs");
+    fs.writeFileSync(remoteAgyBin, REMOTE_AGY_SIM, { mode: 0o755 });
 
     if (fs.existsSync(GO_NODE_BIN)) {
       nodeProc = spawn(
         GO_NODE_BIN,
-        ["--listen", `127.0.0.1:${nodePort}`, "--auth-mode", "dev-token", "--dev-token", devToken],
+        [
+          "--listen",
+          `127.0.0.1:${nodePort}`,
+          "--auth-mode",
+          "dev-token",
+          "--dev-token",
+          devToken,
+          "--allowed-bins",
+          remoteAgyBin,
+        ],
         { stdio: "ignore" },
       );
       const deadline = Date.now() + 5000;

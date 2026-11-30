@@ -20,7 +20,7 @@
 ## 安全模型与已知边界
 
 - **本地 Hub**：每次启动生成 256-bit 随机令牌（支持 `AGENT_REMOTE_HUB_TOKEN` 覆盖），所有 `/api/*` 与 `/ws` 必须通过 `Authorization: Bearer` 或 `HttpOnly; SameSite=Strict` Cookie 鉴权，并强制校验 `Host`、`Origin` 与 `Content-Type: application/json`。
-- **远端节点 (`agent-remote-node`)**：默认拒绝带浏览器 `Origin` 头的跨站 WebSocket 握手；会话按调用身份隔离；Ed25519 `pubkey` 签名绑定 `METHOD + HOST + PATH + timestamp(±60s) + nonce(300s)`。在多用户远端主机上若使用 `tailscale-serve`，建议同时配置 `--token` 或改用 `--auth-mode pubkey`。
+- **远端节点 (`agent-remote-node`)**：默认拒绝带浏览器 `Origin` 头的跨站 WebSocket 握手；会话按调用身份隔离；服务端内置可执行文件白名单，仅允许启动 7 个已知 Agent CLI（`agy`、`opencode`、`claude`、`codex`、`gemini`、`kiro-cli`、`droid`）或节点启动参数 `--allowed-bins` / `AGENT_REMOTE_ALLOWED_BINS` 显式授权的路径；Ed25519 `pubkey` 签名绑定 `METHOD + HOST + PATH + timestamp(±60s) + nonce(300s)`。在多用户远端主机上若使用 `tailscale-serve`，建议同时配置 `--token` 或改用 `--auth-mode pubkey`。
 - **本地工具边界**：文件工具（`read_file` / `write_file` / `edit_file` / `delete_file` / `list_dir` / `glob` / `grep`）受 `WorkspaceSandbox` 与 `PolicyEngine` 约束（含审批期 TOCTOU 哈希校验与 `read` deny 过滤）；`run_command` 在本机宿主 Shell 中运行而非 OS 容器/虚拟机沙箱，因此 `workspace-full` 的命令守卫仅作为纵深防御，高安全需求场景请使用 `default` 或 `auto` 审批模式。
 
 ## 响应

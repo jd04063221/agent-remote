@@ -141,7 +141,7 @@ function resolveHubAppVersion(): string {
       // try next candidate
     }
   }
-  return "0.1.5-b";
+  return "0.1.5-c";
 }
 
 export class AgentRemoteHub {
