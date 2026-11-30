@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { runAcpStdioBridge } from "@agent-remote/acp-server";
 import {
+  compileConfiguredPermissionRules,
   getDefaultConfigPath,
   loadAgentRemoteConfig,
   STARTER_CONFIG_TOML,
@@ -50,6 +51,32 @@ function getCliVersion(): string {
     // fallback below
   }
   return "0.1.5a";
+}
+
+function shellQuotePosix(s: string): string {
+  return `'${s.replaceAll("'", "'\\''")}'`;
+}
+
+function xmlEscape(s: string): string {
+  return s
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
+}
+
+function parseBindHostPort(bind?: string): { host?: string; port?: number } {
+  if (!bind?.trim()) return {};
+  const trimmed = bind.trim();
+  const idx = trimmed.lastIndexOf(":");
+  if (idx === -1) return { host: trimmed };
+  const h = trimmed.slice(0, idx).replace(/^\[|\]$/g, "");
+  const p = Number(trimmed.slice(idx + 1));
+  return {
+    host: h || undefined,
+    port: Number.isFinite(p) && p > 0 ? p : undefined,
+  };
 }
 
 function getFlag(name: string, fallback?: string): string | undefined {
@@ -187,8 +214,9 @@ async function main(): Promise<void> {
     case "hub":
     case "ui": {
       const cfg = loadAgentRemoteConfig();
-      const port = Number(getFlag("--port", "3775"));
-      const host = getFlag("--host", "127.0.0.1")!;
+      const fromBind = parseBindHostPort(cfg.hub.bind);
+      const port = Number(getFlag("--port") ?? fromBind.port ?? 3775);
+      const host = getFlag("--host") ?? fromBind.host ?? "127.0.0.1";
       const dbPath = getDefaultDbPath(getFlag("--db") ?? cfg.hub.db_path);
       const webCandidates = [
         ...(process.env.AGENT_REMOTE_WEB_DIST ? [process.env.AGENT_REMOTE_WEB_DIST] : []),
@@ -201,11 +229,25 @@ async function main(): Promise<void> {
       if (!process.env.AGENT_REMOTE_VERSION) {
         process.env.AGENT_REMOTE_VERSION = getCliVersion();
       }
+      process.on("unhandledRejection", (reason) => {
+        console.error("[agent-remote hub] Unhandled rejection:", reason);
+      });
+      process.on("uncaughtException", (err) => {
+        console.error("[agent-remote hub] Uncaught exception:", err);
+      });
+
       const hub = new AgentRemoteHub({ dbPath, webDistDir });
       const info = await hub.listen(port, host);
       console.log(`agent-remote Hub running at ${info.url}`);
       console.log(`SQLite store: ${dbPath}`);
-      console.log(`Open ${info.url} in your browser for the multi-agent workbench.`);
+      console.log(`Authenticated Workbench URL (sets HttpOnly session cookie):`);
+      console.log(`  ${info.authUrl}`);
+      console.log(`Hub API Token (for CLI/manual unlock): ${info.authToken}`);
+      if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
+        console.warn(
+          `[WARNING] Hub is bound to ${host}. Keep the Hub token secret and restrict access with a firewall or Tailscale/VPN.`,
+        );
+      }
 
       const shutdown = async () => {
         await hub.close();
@@ -294,11 +336,12 @@ async function main(): Promise<void> {
     }
 
     case "exec": {
+      const cfg = loadAgentRemoteConfig();
       const endpoint = getFlag("--endpoint");
       const prompt = getFlag("-p") ?? getFlag("--prompt");
       if (!endpoint || !prompt) {
         console.error(
-          'Usage: ar exec --endpoint wss://<node>.ts.net/v1/ws -p "<prompt>" [--agent antigravity] [--model ...] [--effort high] [--mode plan|default|accept-edits|auto|workspace-full|full-access] [--cwd .] [--output-format text|json]',
+          'Usage: ar exec --endpoint wss://<node>.ts.net/v1/ws -p "<prompt>" [--agent antigravity] [--model ...] [--effort high] [--mode plan|default|accept-edits|auto|workspace-full|full-access] [--key-file <ed25519-privkey>] [--token <api-key>] [--cwd .] [--output-format text|json]',
         );
         process.exit(1);
       }
@@ -307,23 +350,34 @@ async function main(): Promise<void> {
       const format = getFlag("--output-format", "text");
       const model = getFlag("--model");
       const effort = getFlag("--effort") as ThinkingEffort | undefined;
+      const execKeyFile = getFlag("--key-file");
+      const execPrivateKeyPem =
+        (execKeyFile ? fs.readFileSync(execKeyFile, "utf8") : undefined) ??
+        process.env.AGENT_REMOTE_PRIVATE_KEY;
 
       const client = new TailnetDirectClient({
         hostId: "exec",
         endpoint,
-        bearerToken: getFlag("--token", process.env.AGENT_REMOTE_DEV_TOKEN),
+        bearerToken:
+          getFlag("--token") ?? process.env.AGENT_REMOTE_TOKEN ?? process.env.AGENT_REMOTE_DEV_TOKEN,
+        privateKeyPem: execPrivateKeyPem,
         autoReconnect: false,
       });
       await client.connect();
 
       const sessionId = `exec_${crypto.randomBytes(4).toString("hex")}`;
-      const execMode = (getFlag("--mode") as PermissionMode | undefined) ?? "workspace-full";
+      // Honor configured default_mode (defaults to safe `default`) and permission rules
+      // rather than silently escalating headless exec to `workspace-full`.
+      const execMode = (getFlag("--mode") as PermissionMode | undefined) ?? cfg.permissions.default_mode;
       const engine = new LocalToolEngine({
         sandbox: new WorkspaceSandbox({
           workspaceRoot: cwd,
           allowOutsideWorkspace: execMode === "full-access",
         }),
-        policy: new PolicyEngine({ mode: execMode }),
+        policy: new PolicyEngine({
+          mode: execMode,
+          rules: compileConfiguredPermissionRules(cfg.permissions),
+        }),
       });
       const mcp = new McpJsonRpcHandler(engine);
 
@@ -506,35 +560,64 @@ async function main(): Promise<void> {
     case "node": {
       const sub = args[1];
       if (sub === "deploy-script") {
-        const port = getFlag("--port", "19420")!;
+        const portRaw = getFlag("--port", "19420")!;
+        if (!/^\d{1,5}$/.test(portRaw) || Number(portRaw) < 1 || Number(portRaw) > 65535) {
+          console.error(`Invalid --port: ${portRaw}`);
+          process.exit(1);
+        }
+        const port = portRaw;
         const auth = getFlag("--auth", "tailscale-serve")!;
-        const listenHost = getFlag(
-          "--listen-host",
-          auth === "pubkey" || auth === "token" || auth === "dev-token" ? "0.0.0.0" : "127.0.0.1",
-        )!;
+        const allowedAuthModes = new Set(["tailscale-serve", "tailscaled-whois", "pubkey", "token", "dev-token"]);
+        if (!allowedAuthModes.has(auth)) {
+          console.error(`Invalid --auth mode: ${auth}`);
+          process.exit(1);
+        }
+        // Safe-by-default loopback bind; pass --listen-host 0.0.0.0 explicitly for LAN/OpenVPN deployments.
+        const listenHost = getFlag("--listen-host", "127.0.0.1")!;
+        if (!/^[a-zA-Z0-9.:_-]+$/.test(listenHost)) {
+          console.error(`Invalid --listen-host: ${listenHost}`);
+          process.exit(1);
+        }
         const targetOs = getFlag("--os", "linux")!;
         const runUser = getFlag("--user");
+        if (runUser && !/^[a-zA-Z0-9._-]+$/.test(runUser)) {
+          console.error(`Invalid --user: ${runUser}`);
+          process.exit(1);
+        }
         const allowedUsers = getFlag("--allowed-users");
         const workBaseDir = getFlag("--work-base-dir");
+        const isTokenAuth = auth === "token" || auth === "dev-token";
+        const generatedToken = isTokenAuth
+          ? (getFlag("--token") ?? `ar_sk_${crypto.randomBytes(32).toString("base64url")}`)
+          : undefined;
 
         const extraFlags = [
-          allowedUsers ? `--allowed-users ${allowedUsers}` : "",
-          workBaseDir ? `--work-base-dir ${workBaseDir}` : "",
+          allowedUsers ? `--allowed-users ${shellQuotePosix(allowedUsers)}` : "",
+          workBaseDir ? `--work-base-dir ${shellQuotePosix(workBaseDir)}` : "",
         ]
           .filter(Boolean)
           .join(" ");
 
         if (targetOs === "macos" || targetOs === "darwin") {
           const xmlExtraArgs = [
-            ...(allowedUsers ? [`    <string>--allowed-users</string>`, `    <string>${allowedUsers}</string>`] : []),
-            ...(workBaseDir ? [`    <string>--work-base-dir</string>`, `    <string>${workBaseDir}</string>`] : []),
+            ...(allowedUsers
+              ? [`    <string>--allowed-users</string>`, `    <string>${xmlEscape(allowedUsers)}</string>`]
+              : []),
+            ...(workBaseDir
+              ? [`    <string>--work-base-dir</string>`, `    <string>${xmlEscape(workBaseDir)}</string>`]
+              : []),
           ].join("\n");
+          const envFileSetup = isTokenAuth
+            ? `umask 077\ncat <<'ENVEOF' > "$HOME/.config/agent-remote/node.env"\nAGENT_REMOTE_TOKEN=${generatedToken}\nENVEOF\nchmod 600 "$HOME/.config/agent-remote/node.env"\n`
+            : "";
           console.log(`#!/usr/bin/env bash
 set -euo pipefail
 # Run on your remote macOS host (as the logged-in user who authenticated agy/claude/codex)
 # after copying agent-remote-node-darwin-* to /usr/local/bin/agent-remote-node
+# Note: defaults to --listen 127.0.0.1:${port}; re-run deploy-script with --listen-host 0.0.0.0 for LAN/VPN.
 mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs/agent-remote" "$HOME/.config/agent-remote"
-cat <<EOF > "$HOME/Library/LaunchAgents/io.agent-remote.node.plist"
+chmod 700 "$HOME/.config/agent-remote"
+${envFileSetup}cat <<EOF > "$HOME/Library/LaunchAgents/io.agent-remote.node.plist"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -545,9 +628,9 @@ cat <<EOF > "$HOME/Library/LaunchAgents/io.agent-remote.node.plist"
   <array>
     <string>/usr/local/bin/agent-remote-node</string>
     <string>--listen</string>
-    <string>${listenHost}:${port}</string>
+    <string>${xmlEscape(listenHost)}:${port}</string>
     <string>--auth-mode</string>
-    <string>${auth}</string>
+    <string>${xmlEscape(auth)}</string>
 ${xmlExtraArgs ? xmlExtraArgs + "\n" : ""}  </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -567,33 +650,38 @@ ${xmlExtraArgs ? xmlExtraArgs + "\n" : ""}  </array>
 EOF
 launchctl unload "$HOME/Library/LaunchAgents/io.agent-remote.node.plist" 2>/dev/null || true
 launchctl load -w "$HOME/Library/LaunchAgents/io.agent-remote.node.plist"
-${auth === "tailscale-serve" ? `tailscale serve --bg http://127.0.0.1:${port}` : auth === "pubkey" ? `# Append client public keys (one per line) to ~/.config/agent-remote/authorized_keys (hot-reloaded automatically)` : `# Listening with --auth-mode ${auth}`}
+${auth === "tailscale-serve" ? `tailscale serve --bg http://127.0.0.1:${port}` : auth === "pubkey" ? `# Append client public keys (one per line) to ~/.config/agent-remote/authorized_keys (hot-reloaded automatically)` : `# Bearer token saved in ~/.config/agent-remote/node.env (chmod 600)`}
 echo "Done! Connect via ${auth === "tailscale-serve" ? "wss://<your-mac>.<your-tailnet>.ts.net/v1/ws" : `ws://<lan-or-vpn-ip>:${port}/v1/ws`}"
 `);
           break;
         }
 
-        const userLine = runUser
-          ? `User=${runUser}`
-          : `User=\${SUDO_USER:-$(whoami)}`;
+        const systemdEnvFileSetup = isTokenAuth
+          ? `umask 077\ncat <<'ENVEOF' | sudo tee "\${RUN_HOME}/.config/agent-remote/node.env" >/dev/null\nAGENT_REMOTE_TOKEN=${generatedToken}\nENVEOF\nsudo chown "\${RUN_USER}:\${RUN_USER}" "\${RUN_HOME}/.config/agent-remote/node.env"\nsudo chmod 600 "\${RUN_HOME}/.config/agent-remote/node.env"\n`
+          : "";
+        const systemdEnvLine = isTokenAuth
+          ? `EnvironmentFile=\${RUN_HOME}/.config/agent-remote/node.env\n`
+          : "";
         console.log(`#!/usr/bin/env bash
 set -euo pipefail
 # Run on your remote Linux server after copying agent-remote-node-linux-* to /usr/local/bin/agent-remote-node
 # Runs under the same user account that logged in to agy / claude / codex so OAuth credentials and /snap/bin are accessible.
-RUN_USER="${runUser ?? "${SUDO_USER:-$(whoami)}"}"
+# Note: defaults to --listen 127.0.0.1:${port}; pass --listen-host 0.0.0.0 explicitly for LAN/VPN.
+RUN_USER=${runUser ? shellQuotePosix(runUser) : `"${"${SUDO_USER:-$(whoami)}"}"`}
 RUN_HOME="$(getent passwd "$RUN_USER" | cut -d: -f6)"
 mkdir -p "\${RUN_HOME}/.config/agent-remote"
-cat <<EOF | sudo tee /etc/systemd/system/agent-remote-node.service
+chmod 700 "\${RUN_HOME}/.config/agent-remote"
+${systemdEnvFileSetup}cat <<EOF | sudo tee /etc/systemd/system/agent-remote-node.service
 [Unit]
 Description=agent-remote Remote Node
 After=network-online.target
 
 [Service]
 Type=simple
-${runUser ? userLine : "User=${RUN_USER}"}
+User=\${RUN_USER}
 Environment="HOME=\${RUN_HOME}"
 Environment="PATH=\${RUN_HOME}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
-ExecStart=/usr/local/bin/agent-remote-node --listen ${listenHost}:${port} --auth-mode ${auth}${extraFlags ? " " + extraFlags : ""}
+${systemdEnvLine}ExecStart=/usr/local/bin/agent-remote-node --listen ${listenHost}:${port} --auth-mode ${auth}${extraFlags ? " " + extraFlags : ""}
 Restart=always
 RestartSec=2
 
@@ -602,7 +690,7 @@ WantedBy=multi-user.target
 EOF
 sudo systemctl daemon-reload
 sudo systemctl enable --now agent-remote-node
-${auth === "tailscale-serve" ? `sudo tailscale serve --bg http://127.0.0.1:${port}` : auth === "pubkey" ? `# Append client public keys (one per line) to \${RUN_HOME}/.config/agent-remote/authorized_keys (hot-reloaded automatically)` : `# Listening with --auth-mode ${auth}`}
+${auth === "tailscale-serve" ? `sudo tailscale serve --bg http://127.0.0.1:${port}` : auth === "pubkey" ? `# Append client public keys (one per line) to \${RUN_HOME}/.config/agent-remote/authorized_keys (hot-reloaded automatically)` : `# Bearer token saved in \${RUN_HOME}/.config/agent-remote/node.env (chmod 600)`}
 echo "Done! Connect via ${auth === "tailscale-serve" ? "wss://<your-host>.<your-tailnet>.ts.net/v1/ws" : `ws://<lan-or-vpn-ip>:${port}/v1/ws`}"
 `);
         break;

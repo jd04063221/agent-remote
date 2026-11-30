@@ -18,8 +18,8 @@ import (
 
 const (
 	pubkeyAuthScheme   = "AR-Ed25519 "
-	pubkeyMaxSkewSec   = int64(120)
-	pubkeyNonceTTL     = 180 * time.Second
+	pubkeyMaxSkewSec   = int64(60)
+	pubkeyNonceTTL     = 300 * time.Second
 	pubkeyMaxNonces    = 8192
 	sshEd25519KeyType  = "ssh-ed25519"
 	sshEd25519BlobSize = 4 + len(sshEd25519KeyType) + 4 + ed25519.PublicKeySize
@@ -263,9 +263,11 @@ func (a *Authenticator) verifyPubKey(r *http.Request) (Identity, error) {
 		return Identity{}, errors.New("public key is not authorized on this node")
 	}
 
-	// Canonical domain-separated signing string (matches packages/transport/src/ed25519-auth.ts).
-	payload := fmt.Sprintf("agent-remote-auth-v1\n%s\n%s\n%s\n%s\n%s",
-		r.Method, r.URL.Path, tsStr, nonce, pubStr)
+	// Canonical domain-separated signing string bound to Host + Method + Path
+	// (matches packages/transport/src/ed25519-auth.ts).
+	reqHost := strings.ToLower(strings.TrimSpace(r.Host))
+	payload := fmt.Sprintf("agent-remote-auth-v1\n%s\n%s\n%s\n%s\n%s\n%s",
+		r.Method, reqHost, r.URL.Path, tsStr, nonce, pubStr)
 	if !ed25519.Verify(matched.PublicKey, []byte(payload), sigBytes) {
 		return Identity{}, errors.New("invalid Ed25519 signature")
 	}

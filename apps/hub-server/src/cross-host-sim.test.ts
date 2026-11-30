@@ -8,7 +8,9 @@ import { AgentRemoteHub } from "./hub.js";
 
 const GO_NODE_BIN = path.resolve(
   import.meta.dirname,
-  "../../remote-node/bin/agent-remote-node",
+  process.platform === "win32"
+    ? "../../remote-node/bin/agent-remote-node.exe"
+    : "../../remote-node/bin/agent-remote-node",
 );
 
 /**
@@ -242,7 +244,10 @@ describe("Cross-host end-to-end simulation: Remote Tailnet agy -> Local OpenCode
       await new Promise((r) => setTimeout(r, 350));
     }
 
-    hub = new AgentRemoteHub({ dbPath: ":memory:" });
+    hub = new AgentRemoteHub({
+      dbPath: ":memory:",
+      configPath: path.join(tmpDir, "no-config.toml"),
+    });
     const started = await hub.listen(0, "127.0.0.1");
     hubPort = started.port;
   });
@@ -309,7 +314,9 @@ describe("Cross-host end-to-end simulation: Remote Tailnet agy -> Local OpenCode
     });
 
     const wsMsgs: Array<{ type: string; payload: Record<string, unknown> }> = [];
-    const ws = new WebSocket(`ws://127.0.0.1:${hubPort}/ws`);
+    const ws = new WebSocket(`ws://127.0.0.1:${hubPort}/ws`, {
+      headers: { Authorization: `Bearer ${hub.authToken}` },
+    });
     await new Promise<void>((resolve, reject) => {
       ws.on("open", () => resolve());
       ws.on("error", reject);

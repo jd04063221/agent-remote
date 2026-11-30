@@ -70,41 +70,68 @@ export class LocalHttpMcpServer {
   }
 
   private async onRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const auth = req.headers.authorization ?? "";
-    const expected = `Bearer ${this.bearerToken}`;
-    const aBuf = Buffer.from(auth);
-    const bBuf = Buffer.from(expected);
-    if (aBuf.length !== bBuf.length || !crypto.timingSafeEqual(aBuf, bBuf)) {
-      res.writeHead(401, { "Content-Type": "text/plain" });
-      res.end("unauthorized");
-      return;
+    try {
+      const auth = req.headers.authorization ?? "";
+      const expected = `Bearer ${this.bearerToken}`;
+      const aBuf = Buffer.from(auth);
+      const bBuf = Buffer.from(expected);
+      if (aBuf.length !== bBuf.length || !crypto.timingSafeEqual(aBuf, bBuf)) {
+        if (!res.headersSent && !res.destroyed) {
+          res.writeHead(401, { "Content-Type": "text/plain" });
+          res.end("unauthorized");
+        }
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > 20 * 1024 * 1024) {
+          if (!res.headersSent && !res.destroyed) {
+            res.writeHead(413, { "Content-Type": "text/plain" });
+            res.end("payload too large");
+          }
+          return;
+        }
+        chunks.push(buf);
+      }
+      const body = Buffer.concat(chunks).toString("utf8");
+
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (k.toLowerCase() === "authorization") continue;
+        if (typeof v === "string") headers[k] = v;
+      }
+
+      const ctx = this.ctxFactory();
+      const out = await this.handler.handleRpc(
+        {
+          rpcId: crypto.randomUUID(),
+          sessionId: ctx.sessionId,
+          method: req.method ?? "POST",
+          path: req.url ?? "/mcp",
+          headers,
+          body,
+        },
+        ctx,
+      );
+
+      if (!res.headersSent && !res.destroyed) {
+        res.writeHead(out.status || 200, out.headers);
+        res.end(out.body);
+      }
+    } catch {
+      // Aborted client connection or write-after-close must never crash the Hub process.
+      if (!res.headersSent && !res.destroyed) {
+        try {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Local HTTP MCP request failed" }));
+        } catch {
+          // ignore
+        }
+      }
     }
-
-    let body = "";
-    for await (const chunk of req) {
-      body += (chunk as Buffer).toString("utf8");
-    }
-
-    const headers: Record<string, string> = {};
-    for (const [k, v] of Object.entries(req.headers)) {
-      if (k.toLowerCase() === "authorization") continue;
-      if (typeof v === "string") headers[k] = v;
-    }
-
-    const ctx = this.ctxFactory();
-    const out = await this.handler.handleRpc(
-      {
-        rpcId: crypto.randomUUID(),
-        sessionId: ctx.sessionId,
-        method: req.method ?? "POST",
-        path: req.url ?? "/mcp",
-        headers,
-        body,
-      },
-      ctx,
-    );
-
-    res.writeHead(out.status || 200, out.headers);
-    res.end(out.body);
   }
 }

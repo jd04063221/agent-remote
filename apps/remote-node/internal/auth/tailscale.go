@@ -110,6 +110,13 @@ func (a *Authenticator) verifyTailscaleServe(r *http.Request) (Identity, error) 
 	if err := a.checkAllowedUser(user); err != nil {
 		return Identity{}, err
 	}
+	// Optional defense-in-depth: if a Bearer token is also configured, require it even on loopback
+	// so other local users on a multi-user host cannot spoof Tailscale-User-Login.
+	if a.cfg.DevToken != "" {
+		if _, err := a.verifyDevToken(r); err != nil {
+			return Identity{}, fmt.Errorf("tailscale-serve secondary token check failed: %w", err)
+		}
+	}
 	return Identity{UserLogin: user}, nil
 }
 

@@ -535,17 +535,28 @@ export class CodexAppServerSession extends EventEmitter {
     if (method === "item/tool/call") {
       const toolName = String(params.tool ?? params.name ?? "");
       const args = (params.arguments ?? {}) as Record<string, unknown>;
-      const outcome = await this.toolEngine.executeTool(toolName, args, {
-        sessionId: this.localSessionId,
-      });
-      this.send({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          contentItems: [{ type: "inputText", text: outcome.content }],
-          success: outcome.ok,
-        },
-      });
+      try {
+        const outcome = await this.toolEngine.executeTool(toolName, args, {
+          sessionId: this.localSessionId,
+        });
+        this.send({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            contentItems: [{ type: "inputText", text: outcome.content }],
+            success: outcome.ok,
+          },
+        });
+      } catch (err) {
+        this.send({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            contentItems: [{ type: "inputText", text: `Tool error: ${(err as Error).message}` }],
+            success: false,
+          },
+        });
+      }
       return;
     }
 

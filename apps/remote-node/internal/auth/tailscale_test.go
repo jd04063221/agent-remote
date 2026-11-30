@@ -47,6 +47,20 @@ func TestTailscaleServeAuthAntiSpoofAndACL(t *testing.T) {
 	if err != nil || ident.UserLogin != "alice@example.com" {
 		t.Fatalf("expected alice@example.com, got ident=%+v err=%v", ident, err)
 	}
+
+	// 4. Secondary Bearer token in tailscale-serve blocks local header spoofing without token
+	aLayered := New(Config{
+		Mode:         ModeTailscaleServe,
+		AllowedUsers: map[string]struct{}{"alice@example.com": {}},
+		DevToken:     "layered-secret",
+	})
+	if _, err := aLayered.VerifyRequest(req3); err == nil {
+		t.Fatal("expected tailscale-serve with secondary token to reject header-only loopback request")
+	}
+	req3.Header.Set("Authorization", "Bearer layered-secret")
+	if _, err := aLayered.VerifyRequest(req3); err != nil {
+		t.Fatalf("expected tailscale-serve with valid secondary token to succeed: %v", err)
+	}
 }
 
 func TestTailscaledWhoIsOverUnixSocket(t *testing.T) {
@@ -87,16 +101,17 @@ func TestTailscaledWhoIsOverUnixSocket(t *testing.T) {
 	}
 }
 
-func makeSignedPubKeyRequest(t *testing.T, pub ed25519.PublicKey, priv ed25519.PrivateKey, reqPath string, ts int64, nonce string) *http.Request {
+func makeSignedPubKeyRequest(t *testing.T, pub ed25519.PublicKey, priv ed25519.PrivateKey, host, reqPath string, ts int64, nonce string) *http.Request {
 	t.Helper()
 	pubB64 := base64.RawURLEncoding.EncodeToString(pub)
 	tsStr := strconv.FormatInt(ts, 10)
-	payload := fmt.Sprintf("agent-remote-auth-v1\n%s\n%s\n%s\n%s\n%s",
-		http.MethodGet, reqPath, tsStr, nonce, pubB64)
+	payload := fmt.Sprintf("agent-remote-auth-v1\n%s\n%s\n%s\n%s\n%s\n%s",
+		http.MethodGet, host, reqPath, tsStr, nonce, pubB64)
 	sig := ed25519.Sign(priv, []byte(payload))
 	sigB64 := base64.RawURLEncoding.EncodeToString(sig)
 
-	req := httptest.NewRequest(http.MethodGet, reqPath, nil)
+	req := httptest.NewRequest(http.MethodGet, "http://"+host+reqPath, nil)
+	req.Host = host
 	req.Header.Set("Authorization", fmt.Sprintf("AR-Ed25519 pub=%s,ts=%s,nonce=%s,sig=%s",
 		pubB64, tsStr, nonce, sigB64))
 	return req
@@ -128,7 +143,7 @@ func TestPubKeyAuthSigningReplayAndHotReload(t *testing.T) {
 	})
 
 	// 1. Valid Ed25519 signed request succeeds and returns key comment as UserLogin
-	req1 := makeSignedPubKeyRequest(t, pub1, priv1, "/v1/ws", now.Unix(), "0123456789abcdef0123456789abcdef")
+	req1 := makeSignedPubKeyRequest(t, pub1, priv1, "192.168.1.50:19420", "/v1/ws", now.Unix(), "0123456789abcdef0123456789abcdef")
 	ident, err := a.VerifyRequest(req1)
 	if err != nil {
 		t.Fatalf("expected valid pubkey auth: %v", err)
@@ -137,19 +152,26 @@ func TestPubKeyAuthSigningReplayAndHotReload(t *testing.T) {
 		t.Fatalf("expected win-desktop, got %+v", ident)
 	}
 
-	// 2. Exact replay with same nonce is rejected
+	// 1b. Cross-host relay with mismatched Host header is rejected
+	relayReq := makeSignedPubKeyRequest(t, pub1, priv1, "192.168.1.50:19420", "/v1/ws", now.Unix(), "99998888777766665555444433332222")
+	relayReq.Host = "other-node:19420"
+	if _, err := a.VerifyRequest(relayReq); err == nil {
+		t.Fatal("expected cross-host relayed signature to be rejected")
+	}
+
+	// 2. Exact replay with same nonce is rejected (even after 110s because nonce TTL 300s > 2*60s skew)
 	if _, err := a.VerifyRequest(req1); err == nil {
 		t.Fatal("expected replayed nonce to be rejected")
 	}
 
-	// 3. Stale timestamp (>120s skew) is rejected
-	staleReq := makeSignedPubKeyRequest(t, pub1, priv1, "/v1/ws", now.Unix()-300, "abcdef0123456789abcdef0123456789")
+	// 3. Stale timestamp (>60s skew) is rejected
+	staleReq := makeSignedPubKeyRequest(t, pub1, priv1, "192.168.1.50:19420", "/v1/ws", now.Unix()-90, "abcdef0123456789abcdef0123456789")
 	if _, err := a.VerifyRequest(staleReq); err == nil {
 		t.Fatal("expected expired timestamp to be rejected")
 	}
 
 	// 4. Unauthorized key2 is rejected before being added to authorized_keys
-	unauthReq := makeSignedPubKeyRequest(t, pub2, priv2, "/v1/ws", now.Unix(), "11112222333344445555666677778888")
+	unauthReq := makeSignedPubKeyRequest(t, pub2, priv2, "192.168.1.50:19420", "/v1/ws", now.Unix(), "11112222333344445555666677778888")
 	if _, err := a.VerifyRequest(unauthReq); err == nil {
 		t.Fatal("expected unauthorized key2 to be rejected")
 	}

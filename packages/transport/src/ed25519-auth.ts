@@ -175,12 +175,13 @@ export function deriveEd25519PublicKey(
 
 /**
  * Builds a single-use replay-protected `Authorization: AR-Ed25519 ...` header
- * matching `apps/remote-node/internal/auth/pubkey.go`.
+ * bound to Host + Method + Path, matching `apps/remote-node/internal/auth/pubkey.go`.
  */
 export function buildEd25519AuthHeader(
   privateKeyInput: string,
   method: string,
   urlPath: string,
+  host = "",
   nowSec = Math.floor(Date.now() / 1000),
   nonceHex = crypto.randomBytes(16).toString("hex"),
 ): string {
@@ -188,7 +189,8 @@ export function buildEd25519AuthHeader(
   const rawPub = extractRawEd25519Pub(keyObj);
   const pubB64Url = rawPub.toString("base64url");
   const tsStr = String(nowSec);
-  const payload = `agent-remote-auth-v1\n${method.toUpperCase()}\n${urlPath}\n${tsStr}\n${nonceHex}\n${pubB64Url}`;
+  const normHost = host.trim().toLowerCase();
+  const payload = `agent-remote-auth-v1\n${method.toUpperCase()}\n${normHost}\n${urlPath}\n${tsStr}\n${nonceHex}\n${pubB64Url}`;
   const sig = crypto.sign(null, Buffer.from(payload, "utf8"), keyObj);
   const sigB64Url = sig.toString("base64url");
   return `AR-Ed25519 pub=${pubB64Url},ts=${tsStr},nonce=${nonceHex},sig=${sigB64Url}`;

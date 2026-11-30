@@ -103,12 +103,23 @@ export class HubStore {
 
   constructor(dbPath: string) {
     if (dbPath !== ":memory:") {
-      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+      const dir = path.dirname(dbPath);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      try {
+        fs.chmodSync(dir, 0o700);
+      } catch {
+        // Windows / restricted FS
+      }
     }
     this.db = new DatabaseSync(dbPath);
     if (dbPath !== ":memory:") {
       this.db.exec("PRAGMA journal_mode = WAL;");
       this.db.exec("PRAGMA busy_timeout = 5000;");
+      try {
+        fs.chmodSync(dbPath, 0o600);
+      } catch {
+        // Windows / restricted FS
+      }
     }
     this.migrate();
     this.seedDefaults();
@@ -462,6 +473,82 @@ export class HubStore {
       );
   }
 
+  threadExists(id: string): boolean {
+    const row = this.db.prepare("SELECT 1 as ok FROM threads WHERE id = ?").get(id) as
+      | { ok: number }
+      | undefined;
+    return Boolean(row);
+  }
+
+  resetStaleActiveThreads(): number {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        "UPDATE threads SET status = 'idle', updated_at = ? WHERE status IN ('running', 'waiting_approval')",
+      )
+      .run(now);
+    return Number(res.changes ?? 0);
+  }
+
+  updateThreadStatus(id: string, status: ThreadRecord["status"]): ThreadRecord | undefined {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare("UPDATE threads SET status = ?, updated_at = ? WHERE id = ?")
+      .run(status, now, id);
+    if (Number(res.changes ?? 0) === 0) return undefined;
+    return this.getThread(id);
+  }
+
+  updateThreadRemoteSession(id: string, remoteSessionId: string): ThreadRecord | undefined {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare("UPDATE threads SET remote_session_id = ?, updated_at = ? WHERE id = ?")
+      .run(remoteSessionId, now, id);
+    if (Number(res.changes ?? 0) === 0) return undefined;
+    return this.getThread(id);
+  }
+
+  addThreadUsage(
+    id: string,
+    delta: {
+      mainInputTokens?: number;
+      mainOutputTokens?: number;
+      mainCachedInputTokens?: number;
+      mainReasoningTokens?: number;
+      offloadedInputTokens?: number;
+      offloadedOutputTokens?: number;
+      costUsd?: number;
+      exact?: boolean;
+    },
+  ): ThreadRecord | undefined {
+    const current = this.getThread(id);
+    if (!current) return undefined;
+    const nextUsage: TokenUsageBreakdown = {
+      mainInputTokens: current.usage.mainInputTokens + (delta.mainInputTokens ?? 0),
+      mainOutputTokens: current.usage.mainOutputTokens + (delta.mainOutputTokens ?? 0),
+      mainCachedInputTokens:
+        current.usage.mainCachedInputTokens + (delta.mainCachedInputTokens ?? 0),
+      mainReasoningTokens: current.usage.mainReasoningTokens + (delta.mainReasoningTokens ?? 0),
+      offloadedInputTokens: current.usage.offloadedInputTokens + (delta.offloadedInputTokens ?? 0),
+      offloadedOutputTokens:
+        current.usage.offloadedOutputTokens + (delta.offloadedOutputTokens ?? 0),
+      ...(current.usage.totalCostUsd !== undefined || delta.costUsd !== undefined
+        ? {
+            totalCostUsd: Number(
+              ((current.usage.totalCostUsd ?? 0) + (delta.costUsd ?? 0)).toFixed(6),
+            ),
+          }
+        : {}),
+      exact: Boolean(current.usage.exact || delta.exact),
+    };
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare("UPDATE threads SET usage_json = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify(nextUsage), now, id);
+    if (Number(res.changes ?? 0) === 0) return undefined;
+    return this.getThread(id);
+  }
+
   deleteThread(id: string): void {
     this.db.prepare("DELETE FROM thread_events WHERE thread_id = ?").run(id);
     this.db.prepare("DELETE FROM threads WHERE id = ?").run(id);
@@ -483,12 +570,33 @@ export class HubStore {
     };
   }
 
-  listEvents(threadId: string, limit = 500): ThreadEventRecord[] {
-    const rows = this.db
-      .prepare(
-        "SELECT * FROM thread_events WHERE thread_id = ? ORDER BY id ASC LIMIT ?",
-      )
-      .all(threadId, limit) as Array<Record<string, unknown>>;
+  listEvents(threadId: string, limit = 500, beforeId?: number): ThreadEventRecord[] {
+    const clampedLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
+    // Always fetch the LATEST `limit` events (or latest before `beforeId`), then return in ascending
+    // chronological order so long threads show recent messages and restore recent history.
+    const rows = (
+      beforeId !== undefined
+        ? this.db
+            .prepare(
+              `SELECT * FROM (
+                 SELECT * FROM thread_events
+                 WHERE thread_id = ? AND id < ?
+                 ORDER BY id DESC
+                 LIMIT ?
+               ) ORDER BY id ASC`,
+            )
+            .all(threadId, beforeId, clampedLimit)
+        : this.db
+            .prepare(
+              `SELECT * FROM (
+                 SELECT * FROM thread_events
+                 WHERE thread_id = ?
+                 ORDER BY id DESC
+                 LIMIT ?
+               ) ORDER BY id ASC`,
+            )
+            .all(threadId, clampedLimit)
+    ) as Array<Record<string, unknown>>;
     return rows.map((r) => ({
       id: Number(r.id),
       threadId: String(r.thread_id),

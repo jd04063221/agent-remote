@@ -73,6 +73,7 @@ export function resolveSubagentPlans(params: {
   blueprints: SubagentBlueprint[];
   overrides: Record<string, SubagentTaskOverride>;
   catalogsByProfile?: Record<string, CatalogSnapshot>;
+  profilesById?: Record<string, { hostId: string }>;
 }): ResolvedSubagentPlan[] {
   const plans: ResolvedSubagentPlan[] = [];
 
@@ -80,7 +81,11 @@ export function resolveSubagentPlans(params: {
     const ov = params.overrides[bp.name];
     const enabled = ov?.enabled ?? true;
     const explicitProfileId = ov?.profileId || bp.defaultProfileId || undefined;
-    const explicitHostId = ov?.hostId || (explicitProfileId ? bp.defaultHostId : undefined);
+    const profileHostId = explicitProfileId
+      ? params.profilesById?.[explicitProfileId]?.hostId
+      : undefined;
+    const explicitHostId =
+      ov?.hostId || profileHostId || (explicitProfileId ? bp.defaultHostId : undefined);
     const hostId = explicitHostId ?? params.parentHostId;
     const profileId = explicitProfileId ?? params.parentProfileId;
     const crossHostOrProfile =
@@ -146,7 +151,8 @@ export function registerFederatedSubagentTools(options: {
   plans?: ResolvedSubagentPlan[];
   getPlans?: () => ResolvedSubagentPlan[];
   executor: FederatedExecutor;
-  usage: TokenUsageBreakdown;
+  usage?: TokenUsageBreakdown;
+  onOffloadedUsage?: (inputTokens: number, outputTokens: number) => void;
 }): void {
   const resolveLiveFederated = () => {
     const all = options.getPlans ? options.getPlans() : (options.plans ?? []);
@@ -203,8 +209,14 @@ export function registerFederatedSubagentTools(options: {
         pureInferenceOnly: false,
         readOnly: plan.readOnly,
       });
-      options.usage.offloadedInputTokens += res.inputTokens ?? 0;
-      options.usage.offloadedOutputTokens += res.outputTokens ?? 0;
+      const inTok = res.inputTokens ?? 0;
+      const outTok = res.outputTokens ?? 0;
+      if (options.onOffloadedUsage) {
+        options.onOffloadedUsage(inTok, outTok);
+      } else if (options.usage) {
+        options.usage.offloadedInputTokens += inTok;
+        options.usage.offloadedOutputTokens += outTok;
+      }
       return { ok: res.ok, content: res.output };
     },
   };
@@ -247,8 +259,14 @@ export function registerFederatedSubagentTools(options: {
         pureInferenceOnly: true,
         readOnly: true,
       });
-      options.usage.offloadedInputTokens += res.inputTokens ?? 0;
-      options.usage.offloadedOutputTokens += res.outputTokens ?? 0;
+      const inTok = res.inputTokens ?? 0;
+      const outTok = res.outputTokens ?? 0;
+      if (options.onOffloadedUsage) {
+        options.onOffloadedUsage(inTok, outTok);
+      } else if (options.usage) {
+        options.usage.offloadedInputTokens += inTok;
+        options.usage.offloadedOutputTokens += outTok;
+      }
       return { ok: res.ok, content: res.output };
     },
   };

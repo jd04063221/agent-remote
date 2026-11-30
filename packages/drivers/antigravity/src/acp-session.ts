@@ -488,15 +488,40 @@ export class AcpRemoteSession extends EventEmitter {
 
       if (method === "session/request_permission") {
         const toolCall = (params.toolCall ?? {}) as Record<string, unknown>;
-        const serialized = JSON.stringify(toolCall).toLowerCase();
         const options = (params.options ?? []) as Array<{ optionId: string; kind?: string }>;
+        // Inspect ONLY structured tool identity metadata (never rawInput/arguments/content)
+        // so model-controlled arguments cannot spoof local MCP identity.
+        const kind = typeof toolCall.kind === "string" ? toolCall.kind.toLowerCase().trim() : "";
+        const identityFields = [
+          toolCall.serverName,
+          toolCall.toolName,
+          toolCall.name,
+          toolCall.title,
+        ]
+          .filter((v): v is string => typeof v === "string")
+          .map((v) => v.toLowerCase().trim());
+
+        const isRemoteBuiltinKind =
+          kind === "execute" ||
+          kind === "edit" ||
+          kind === "delete" ||
+          kind === "read" ||
+          kind === "search" ||
+          kind === "fetch";
+
         const isLocalMcp =
-          toolCall.kind === "mcp" ||
-          serialized.includes("agent_remote_local") ||
-          serialized.includes("local_mcp__") ||
-          serialized.includes("dispatch_subagent") ||
-          serialized.includes("call_remote_model") ||
-          serialized.includes("mcp__");
+          !isRemoteBuiltinKind &&
+          (kind === "mcp" ||
+            identityFields.some(
+              (f) =>
+                f === "agent_remote_local" ||
+                f === "dispatch_subagent" ||
+                f === "call_remote_model" ||
+                f.startsWith("agent_remote_local") ||
+                f.startsWith("local_mcp__") ||
+                f.startsWith("mcp__agent_remote_local") ||
+                f.includes("agent_remote_local/"),
+            ));
 
         if (isLocalMcp || !this.blockRemoteBuiltins) {
           const allowOpt =

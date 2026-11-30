@@ -167,7 +167,7 @@ describe("Hub persistence, cross-restart resume, incognito mode, exact usage, an
 
     try {
       // --- Instance 1: live Codex quota + turn 1 ---
-      const hub1 = new AgentRemoteHub({ dbPath });
+      const hub1 = new AgentRemoteHub({ dbPath, configPath: path.join(tmp, "no-config.toml") });
       hub1.store.upsertHost({
         id: "local-box",
         name: "Local Test Box",
@@ -231,7 +231,7 @@ describe("Hub persistence, cross-restart resume, incognito mode, exact usage, an
 
       // --- Instance 2 (simulates Hub restart / shared CLI-Web SQLite) ---
       fs.writeFileSync(logFile, "");
-      const hub2 = new AgentRemoteHub({ dbPath });
+      const hub2 = new AgentRemoteHub({ dbPath, configPath: path.join(tmp, "no-config.toml") });
       try {
         await hub2.sendPrompt(tResumable.id, { prompt: "Continue resumable" });
         await waitForIdle(hub2, tResumable.id);

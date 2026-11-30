@@ -28,6 +28,8 @@ func main() {
 	workBaseDir := flag.String("work-base-dir", os.Getenv("AGENT_REMOTE_WORK_BASE_DIR"), "Base directory for per-session isolated workdirs (auto-switches to Snap-shared dir for /snap/bin/* CLIs)")
 	envFilePath := flag.String("env-file", os.Getenv("AGENT_REMOTE_ENV_FILE"), "Optional dotenv file loaded at startup (defaults to ~/.config/agent-remote/node.env if present)")
 	maxSessions := flag.Int("max-sessions", 16, "Maximum concurrent remote agent sessions")
+	allowedOriginsFlag := flag.String("allowed-origins", os.Getenv("AGENT_REMOTE_ALLOWED_ORIGINS"), "Comma-separated allowed browser Origin URLs for /v1/ws (empty = reject all browser Origin headers)")
+	detachedTTL := flag.Duration("detached-session-ttl", 10*time.Minute, "Idle TTL before reaping disconnected remote sessions")
 	flag.Parse()
 
 	if targetEnv := strings.TrimSpace(*envFilePath); targetEnv != "" {
@@ -80,10 +82,19 @@ func main() {
 		TailscaledSock:     *tailscaledSock,
 	})
 
+	allowedOrigins := make(map[string]struct{})
+	for _, o := range strings.Split(*allowedOriginsFlag, ",") {
+		if trimmed := strings.TrimSpace(o); trimmed != "" {
+			allowedOrigins[trimmed] = struct{}{}
+		}
+	}
+
 	nodeSrv := server.New(server.Config{
-		Auth:        authenticator,
-		MaxSessions: *maxSessions,
-		WorkBaseDir: strings.TrimSpace(*workBaseDir),
+		Auth:               authenticator,
+		MaxSessions:        *maxSessions,
+		WorkBaseDir:        strings.TrimSpace(*workBaseDir),
+		AllowedOrigins:     allowedOrigins,
+		DetachedSessionTTL: *detachedTTL,
 	})
 
 	httpSrv := &http.Server{
@@ -95,6 +106,9 @@ func main() {
 	go func() {
 		log.Printf("agent-remote-node v%s listening on %s (auth=%s, maxSessions=%d)",
 			server.NodeVersion, *listenAddr, *authMode, *maxSessions)
+		if auth.Mode(*authMode) == auth.ModeTailscaleServe && resolvedToken == "" {
+			log.Printf("security notice: tailscale-serve trusts loopback Tailscale-User-Login headers; on multi-user hosts also set --token or use --auth-mode pubkey")
+		}
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("server failed: %v", err)
 		}

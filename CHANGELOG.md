@@ -4,6 +4,42 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 安全加固（Security）
+- **本地 Hub 全链路鉴权与 CSRF / DNS Rebinding 防护**：
+  - Hub 每次启动自动生成 256-bit 随机令牌（支持 `AGENT_REMOTE_HUB_TOKEN` 覆盖），所有 `/api/*` 与 `/ws` 必须通过 `Authorization: Bearer` 或 `HttpOnly; SameSite=Strict` Cookie 鉴权；`GET /?token=<token>` 自动换取 Cookie 并 302 跳转至 `/`，`POST /api/auth/session` 支持解锁页手动登录。
+  - 移除 `Access-Control-Allow-Origin: *`，拒绝预检 `OPTIONS`，严格校验 `Host`、`Origin` 以及写请求 `Content-Type: application/json`（阻断 `text/plain` 跨站 CSRF 与 DNS Rebinding）；WebSocket `/ws` 改为显式 `noServer` 升级校验并挂载 `error` 监听。
+  - `ar ui` 打印带令牌的直达 URL 并在非回环绑定时输出安全警告；Electron 桌面端自动加载认证 URL，Web 端在未认证时展示 Hub API Token 解锁界面；SQLite 数据目录与库文件在 POSIX 上强制收紧至 `0700` / `0600`。
+- **Go 远端节点（`agent-remote-node`）防跨源、会话归属隔离与防重放加固**：
+  - `CheckOrigin` 不再恒为 `true`：默认拒绝带浏览器 `Origin` 头的跨站 WebSocket 连接（仅放行原生客户端或 `--allowed-origins` 白名单）。
+  - 为每个远端会话记录创建者身份 `owner`，`session_stdin`、`session_kill`、`session_resume` 与 `mcp_rpc_res` 均强制校验会话归属。
+  - `pubkey` 模式将时间偏斜收紧至 `±60s`、Nonce 去重窗口延长至 `300s`（消除重放空窗），并将 Ed25519 签名绑定至规范化 `Host` 防止跨主机中继；`tailscale-serve` 模式支持叠加 `--token` 二因子校验并在未设二因子时打印多用户主机提示。
+- **权限模型、沙箱、子代理审批门禁与命令注入修复**：
+  - 修复 `default` 模式下通过 `dispatch_subagent` 委派子代理绕过人工审批的漏洞：子代理严格继承父线程权限模式并通过父线程审批队列（审批卡展示所属线程、子代理名称及调用参数）。
+  - 重写 `auto` 模式只读命令解析器，彻底禁止 Shell 拼接/替换元字符（`;`、`&&`、`||`、`$()`、反引号、重定向）以及 `git branch -D` / 新建分支参数；强化破坏性命令与敏感宿主路径拦截（拦截 `rm -fr /`、`rm -rf ~`、`(sudo ...)`、`~/.ssh`、`id_ed25519`、`/etc/shadow`）。
+  - 修复 `WorkspaceSandbox` `.git` 路径校验大小写敏感问题（跨平台拦截 `.GIT/hooks/pre-commit`）；`grep` / `glob` 遵守 `read` deny 规则（不再泄露 `.env` 等禁读文件）；畸形 `deny` 规则改为 fail-closed 而不是静默忽略；联邦 MCP 审批卡展示参数摘要并按参数签名隔离“本会话允许”范围。
+  - 修复 ACP `session/request_permission` 通过序列化 `toolCall` 导致模型可控参数欺骗本地 MCP 识别的问题，改为仅校验结构化工具标识字段。
+  - 消除 Windows `LocalProcessChannel` 经 `cmd.exe` 拼接参数引发的命令注入（全平台 `shell: false`，直接解析 `.cjs`/`.js`/npm `.cmd` shim 交由 `node` 执行或通过环境变量传递给 PowerShell）；将 Claude 恢复历史移出 `--append-system-prompt` CLI 参数改为 stdin JSON 传递；SSH 通道禁止 `-` 开头目标并加 `--`，改由 stdin base64 bootstrap 传输脚本与 Token 避免 `ps` 泄露；`ar node deploy-script` 默认绑定 `127.0.0.1`、严格转义参数并为 `token` 模式自动生成 `0600` 权限 `node.env`；`ar exec` 默认遵循 `config.toml` 的 `default_mode` 与权限规则。
+
+### 架构与可靠性修复（Fixed）
+- **Hub 线程状态单一事实来源（SSOT）与事件存储优化**：
+  - 消除闭包持有旧 `ThreadRecord` 整行覆盖数据库的问题：改为针对列原子更新（`updateThreadStatus` / `addThreadUsage` / `updateThreadRemoteSession`），多轮 Token 准确累加，不再在中途误播 `idle`，删除运行中线程不再复活或残留 `turn_cancelled`。
+  - 修复 `listEvents` 只取最早 500 条的问题：改为取最近 500 条并按时间正序返回（支持 `limit` / `beforeId` 分页）；新增流式 `text_delta`/`thought_delta` 内存合并落盘以消除每 token 同步 SQLite 写阻塞；启动时自动将上次崩溃遗留的 `running`/`waiting_approval` 线程复位为 `idle`，并同步更新 `config.toml` 主机/Profile 变更。
+- **断线续传闭环与并发阻塞修复**：
+  - `TailnetDirectClient` 修复单次重连失败后停止重试的问题，改为指数退避持续重连 + 25s 周期心跳检测 + 按 `seq` 去重重放帧 + 缺失 `payload` 防崩溃校验。
+  - Go 远端节点改为异步并发处理 `probe_req` / `catalog_req` / `quota_req` / `spawn_session` / `session_resume`（防慢探测堵死会话）、对 EventRing 重放与实时输出加锁并在环形缓冲溢出时显式告警、新增失联会话超时回收器（`--detached-session-ttl`，默认 `10m`）以及断线重连期 MCP 回调等待窗口。
+- **本地工具、进程健壮性与 UI/Desktop 细节修复**：
+  - 修复 `edit_file` 对替换文本 `$&`/`$$` 特殊序列误解析、CRLF 文件多行匹配失败、审批期间文件被外部修改后静默覆盖（新增 SHA-256 TOCTOU 冲突校验）。
+  - 将 `grep` / `glob` 改为异步 `fs.promises` 分片让出事件循环并设正则长度与耗时预算；修复 Hub JSON 请求体与 `run_command` 按块解码 UTF-8 导致中文乱码的问题（改为 `Buffer.concat` 与 `StringDecoder`）。
+  - 补齐 `http-mcp-server` 请求中途断开防护、`mcp-federation` 缺失本地二进制 `error` 监听、Codex 工具回调异常捕获、SSH 主机不误探本机模型目录、编辑/失败主机时清理关联 runtime、失败路径清理 MCP/临时目录资源、Electron 启动失败弹窗退出，以及全仓库统一未捕获异常兜底日志。
+  - Web UI 在无痕模式选择 `gemini`/`kiro`/`factory-droid` 时给出明确边界提示，并渲染思考档位降级通知（`system_notice`）。
+
+### 测试、CI/CD 与文档（Tests, CI & Docs）
+- 补齐 Windows 跨平台测试兼容（`acp-cwd` `file://` URI、`tool-plane` Windows PowerShell 冷启动超时余量、Go/TS 直接运行 `.cjs` 测试脚本）并新增全套安全与一致性回归测试。
+- CI（`.github/workflows/ci.yml`）扩展至 `ubuntu-latest`、`macos-latest`、`windows-latest` 三平台矩阵并运行 `typecheck`；Release（`.github/workflows/release.yml`）收紧最小权限、增加发版前测试门禁并锁定 `electron@45.5.0` 与 `electron-builder@26.18.0` 版本。
+- 同步对齐全部文档（`README.md`、`SECURITY.md`、`docs/architecture.md`、`docs/usage.md`、`docs/tailscale-deploy.md`），移除未实现特性表述并明确实际安全边界。
+
 ## [0.1.5a] - 2026-11-28
 
 > [!WARNING]

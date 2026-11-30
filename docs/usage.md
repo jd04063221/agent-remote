@@ -113,7 +113,7 @@ ar --help
    >
    > **远端后台环境与 `nvm` / `volta` / API Key**：`agent-remote-node` 会自动扫描 `nvm`、`fnm`、`volta`、`pnpm`、`bun`、Homebrew、Snap、Windows `%APPDATA%\npm` 等常见 CLI 安装目录并补入子进程 `PATH`；若需向后台服务注入 `DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`、`HTTPS_PROXY` 等环境变量，可直接写入远端 `~/.config/agent-remote/node.env`（自动加载）或通过 `--env-file <path>` 指定。
    >
-   > **macOS / Windows 远端说明**：均推荐使用 `--auth-mode tailscale-serve`；macOS 远端的 Claude 额度探测已原生支持系统 Keychain；Windows 远端已原生适配 `.cmd` / `.ps1` 包装脚本与 `taskkill /T /F` 进程树清理。
+   > **macOS / Windows 远端说明**：推荐使用 `--auth-mode tailscale-serve` 或 `--auth-mode pubkey`（多用户主机请使用 `pubkey` 或叠加 `--token`）；`ar node deploy-script` 默认仅绑定 `127.0.0.1` 回环地址，如用于局域网/OpenVPN 请显式传 `--listen-host 0.0.0.0`；Windows 远端已原生适配 `.cmd` / `.ps1` / `.cjs` 脚本与 `taskkill /T /F` 进程树清理。
 
 3. **在本地验证连通性**：
    ```bash
@@ -245,13 +245,13 @@ deny = ["write(.git/**)", "command(rm -rf /*)", "command(sudo *)"]
 
 | Agent | 配置值 | 远端隔离/禁用策略 | 动态模型目录 | 剩余额度探测 | 精确 Token 统计 | 跨重启远端恢复 | 远端无痕模式 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Antigravity (`agy`)** | `antigravity` | ACP + 远端工具拒批 + 本地 MCP | ✅ `agy models` + `session/new` | 订阅等级（如 `Google AI Pro`） | ✅ ACP `usage` / 估算兜底 | ✅ `session/load` + 本地回填 | ✅ 本地历史回填 |
-| **OpenCode** | `opencode` | `OPENCODE_CONFIG_CONTENT` 禁内置工具 | ✅ `opencode models` + ACP | ✅ DeepSeek / OpenRouter 实时余额 | ✅ ACP `usage` / 估算兜底 | ✅ `session/load` + 本地回填 | ✅ 本地历史回填 |
-| **Claude Code** | `claude` | `--disallowedTools` + `--mcp-config` | ✅ 别名列表 + 参数透传 | ✅ OAuth 5h/周窗口剩余 % 与重置时间 | ✅ 真实 `usage` + 美元费用 | ✅ `--resume <id>` | ✅ `--no-session-persistence` |
+| **Antigravity (`agy`)** | `antigravity` | ACP + 远端工具拒批 + 本地 MCP | ✅ `agy models` + `session/new` | 订阅等级（禁用 OAuth/内部额度探测） | ✅ ACP `usage` / 估算兜底 | ✅ `session/load` + 本地回填 | ✅ `--gemini-dir` 隔离 + 本地历史回填 |
+| **OpenCode** | `opencode` | `OPENCODE_CONFIG_CONTENT` 禁内置工具 | ✅ `opencode models` + ACP | ✅ DeepSeek / OpenRouter 实时余额 | ✅ ACP `usage` / 估算兜底 | ✅ `session/load` + 本地回填 | ✅ `XDG_DATA_HOME` 隔离 + 本地历史回填 |
+| **Claude Code** | `claude` | `--disallowedTools` + `--mcp-config` | ✅ 别名列表 + 参数透传 | 禁用 OAuth 探测（展示本会话精确消耗与费用） | ✅ 真实 `usage` + 美元费用 | ✅ `--resume <id>` | ✅ `--no-session-persistence` |
 | **Codex CLI** | `codex` | `app-server` `read-only` + `dynamicTools` + 审批拦截 | ✅ `model/list` 含思考档位 | ✅ 实时 `account/rateLimits/read` 5h/周窗口 | ✅ `thread/tokenUsage/updated` | ✅ `thread/resume` | ✅ `-c ephemeral=true` |
-| **Gemini CLI** | `gemini` | `.gemini/policies/` TOML 全局 deny 内置工具 | ✅ ACP | 本地估算（上游暂无限额 API） | ✅ ACP `usage` / 估算兜底 | ✅ `session/load` + 本地回填 | ✅ 本地历史回填 |
-| **Kiro CLI** | `kiro` | V3 Profile allowlist `@agent_remote_local/*` | ✅ `kiro-cli chat --list-models` | 本地估算（上游暂无限额 API） | ✅ ACP `usage` / 估算兜底 | ✅ `session/load` + 本地回填 | ✅ 本地历史回填 |
-| **Factory Droid** | `factory-droid` | `--remove-tools` + `--add-tools MCP:agent_remote_local` | ✅ 读取远端 `~/.factory/settings.json` | ✅ DeepSeek / OpenRouter 实时余额 | ✅ ACP `usage` / 估算兜底 | ✅ `session/load` + 本地回填 | ✅ 本地历史回填 |
+| **Gemini CLI** | `gemini` | `.gemini/policies/` TOML 全局 deny 内置工具 | ✅ ACP | 本地估算（上游暂无限额 API） | ✅ ACP `usage` / 估算兜底 | ✅ `session/load` + 本地回填 | ⚠️ 仅隔离临时工作目录（CLI 无原生无痕参数） |
+| **Kiro CLI** | `kiro` | V3 Profile allowlist `@agent_remote_local/*` | ✅ `kiro-cli chat --list-models` | 本地估算（上游暂无限额 API） | ✅ ACP `usage` / 估算兜底 | ✅ `session/load` + 本地回填 | ⚠️ 仅隔离临时工作目录（CLI 无原生无痕参数） |
+| **Factory Droid** | `factory-droid` | `--remove-tools` + `--add-tools MCP:agent_remote_local` | ✅ 读取远端 `~/.factory/settings.json` | ✅ DeepSeek / OpenRouter 实时余额 | ✅ ACP `usage` / 估算兜底 | ✅ `session/load` + 本地回填 | ⚠️ 仅隔离临时工作目录（CLI 无原生无痕参数） |
 
 ---
 
@@ -263,7 +263,9 @@ deny = ["write(.git/**)", "command(rm -rf /*)", "command(sudo *)"]
 
 ```bash
 ar ui --port 3775
-# 浏览器打开 http://127.0.0.1:3775
+# 终端会打印带一次性认证令牌的直达链接：http://127.0.0.1:3775/?token=<token>
+# 浏览器打开后自动写入 HttpOnly; SameSite=Strict Cookie 并跳转至 /；
+# 若手动访问 http://127.0.0.1:3775，也可在解锁页粘贴终端打印的 Hub API Token。
 ```
 
 使用 Electron 桌面窗口运行（需在具备桌面环境的机器安装 `electron`）：
@@ -376,15 +378,15 @@ ar doctor --endpoint wss://<host>.ts.net/v1/ws
 # 查询远端实时模型列表与思考档位
 ar models --endpoint wss://<host>.ts.net/v1/ws --agent antigravity
 
-# 查询远端剩余额度 / 余额（支持 --profile 或 --endpoint）
-ar quota --profile us-claude
+# 查询远端剩余额度 / 余额（支持 Codex 官方 RPC 与 OpenCode/Droid 按量 API 余额；Claude/Antigravity 已禁用 OAuth 探测）
 ar quota --profile us-codex
 ar quota --endpoint wss://<host>.ts.net/v1/ws --agent opencode
 
-# 无头单次执行（适合脚本与自动化，支持 --output-format text|json）
+# 无头单次执行（默认遵循 config.toml 的 permissions.default_mode 与规则；需要自动放行时显式传 --mode）
 ar exec --endpoint wss://<host>.ts.net/v1/ws \
   --agent antigravity \
   --effort medium \
+  --mode auto \
   --cwd /path/to/local/repo \
   -p "分析 src/ 目录结构并列出所有待办 TODO" \
   --output-format json
@@ -415,20 +417,23 @@ ar exec --endpoint wss://<host>.ts.net/v1/ws \
   - **本地重启 Hub 或切换终端/网页**：系统优先使用保存的 `remote_session_id` 调用各 Agent 的原生恢复能力（`session/load` / `--resume` / `thread/resume`）；若远端不支持或会话已过期，则自动从本地 SQLite 读取历史对话拼装上下文回填，确保不断片。
 - **远端无痕模式（Remote Incognito）**：
   - 启用方式：`config.toml` 设置 `ephemeral_remote = true`、CLI 加 `--ephemeral` / `--incognito`、或 Web 新建线程勾选 **Remote incognito**。
-  - 效果：自动向支持无痕参数的远端 CLI 传递禁用落盘参数（Claude `--no-session-persistence`、Codex `-c ephemeral=true`），不记录远端 `remote_session_id`，所有历史仅留在你本机 SQLite 并在下次重启时通过本地回填恢复上下文。
+  - 效果：对 **Antigravity**（`--gemini-dir` 软链隔离）、**OpenCode**（`XDG_DATA_HOME` 隔离）、**Claude**（`--no-session-persistence`）与 **Codex**（`-c ephemeral=true`）实现完整远端对话历史隔离，不记录远端 `remote_session_id`，所有历史仅留在你本机 SQLite 并在下次重启时通过本地回填恢复上下文；对于缺乏原生无痕参数的 **Gemini / Kiro / Factory Droid**，仅隔离会话临时工作目录（Web 新建线程时也会给出对应提示）。
 
 ---
 
 ## 9. 本地 MCP 联邦与安全权限控制
 
-- **路径沙箱防越狱**：本地工具引擎对所有文件读写做 `fs.realpath` 规范化，严格限制在当前线程绑定的工作目录 / Git Worktree 内，并默认禁止修改 `.git/hooks` 等高危路径。
+- **本地 Hub 与文件工具安全防线**：
+  - 本地 Hub 强制校验启动随机 Token（`Bearer` 或 `HttpOnly; SameSite=Strict` Cookie）、`Host`、`Origin` 与 `Content-Type: application/json`，防御跨站 CSRF 与 DNS Rebinding。
+  - 本地文件/搜索工具对路径做 `fs.realpath` 规范化、大小写不敏感 `.git` 保护、`edit_file`/`write_file` 审批期 TOCTOU 哈希防覆盖校验，且 `grep` / `glob` 同样遵守 `read` deny 规则（不会泄露 `.env` 等被禁读文件）。
+  - 子代理严格继承父线程权限模式并通过父线程审批队列；联邦 MCP 工具审批卡展示参数摘要，并按参数签名限定“本会话允许”范围。
 - **本地权限模式（由低到高 6 档）**：
   - `plan`（只读规划）：工作区内纯只读，拒绝一切文件写入、删除与命令执行。
-  - `default`（逐次询问）：工作区内读取/搜索放行，文件写入、删除和 Shell 命令均需弹窗/终端审批（含彩色 Diff 预览）。
+  - `default`（逐次询问）：工作区内读取/搜索放行，文件写入、删除、Shell 命令和联邦 MCP 均需审批（含彩色 Diff / 命令 / 参数预览）。
   - `accept-edits`（工作区自动编辑）：工作区内自动放行文件写入/编辑，删除与 Shell 命令仍需审批。
-  - `auto`（工作区安全自动）：工作区内自动放行文件编辑与只读检查命令（如 `git status/diff/log`），其他命令仍需审批。
-  - `workspace-full`（工作区完全权限）：严格限定在当前工作区沙盒内（保护 `.git/hooks` 等），工作区内读写、删除、任意构建/测试命令及本地 MCP 全部免审批自动执行（仍拦截 `sudo`、`rm -rf /`、`mkfs` 等高危命令）。
-  - `full-access`（完全权限·无沙盒）：解除工作区目录沙盒限制，自动放行全机路径读写、删除、全部命令（含 `sudo`）与本地 MCP（仅保留 `rm -rf /`、`mkfs`、`format`、fork bomb 极端毁灭操作兜底）。
+  - `auto`（工作区安全自动）：工作区内自动放行文件编辑与无 Shell 拼接符的只读检查命令（如 `git status`/`git diff`/`git log`/`git branch --show-current`/`ls`），其他命令仍需审批。
+  - `workspace-full`（工作区自动执行）：文件工具限定在工作区沙盒内（保护 `.git/hooks` 等），工作区内读写、删除、命令及本地 MCP 自动放行，并拦截 `sudo`/`rm -rf /`/`rm -rf ~` 及常见宿主凭据路径（`~/.ssh`、`/etc/shadow` 等）。**注意**：`run_command` 运行在本机宿主 Shell 而非 OS 容器/虚拟机，若需强边界请使用 `default` 或 `auto` 模式。
+  - `full-access`（完全权限·无沙盒）：解除工作区目录沙盒限制，自动放行全机路径读写、删除、全部命令（含 `sudo`）与本地 MCP（仅保留 `rm -rf /`、`rm -rf ~`、`mkfs`、`format`、fork bomb 极端毁灭操作兜底）。
 - **本地 MCP 联邦（`[local_mcp.*]`）**：在 `config.toml` 配置本地 stdio MCP Server（如本地 PostgreSQL、内网文档库），Hub 启动时会自动把其工具挂载到 Local Tool Engine，经由权限网关审批后暴露给远端 Agent，无需把内网数据库暴露到公网。
 
 ---
@@ -462,8 +467,8 @@ pnpm --filter @agent-remote/desktop dist:linux
 
 ### GitHub Actions 自动 CI 与 Release 发版
 仓库已内置两条工作流：
-- `.github/workflows/ci.yml`：每次 Push / PR 自动跑 Go `-race` 测试、6 平台交叉编译检查、TS 全量构建与 Vitest。
-- `.github/workflows/release.yml`：推送 `v*` 标签（或在 GitHub Actions 页面手动触发 `workflow_dispatch`）即自动构建全部 6 平台 `agent-remote-node`、CLI+Web 便携包、macOS/Windows/Linux Electron 安装包及 SHA256 校验文件，并发布到 GitHub Releases：
+- `.github/workflows/ci.yml`：每次 Push / PR 自动跑 Go `-race` 测试、6 平台交叉编译检查，以及 `ubuntu-latest` / `macos-latest` / `windows-latest` 三平台 TS 全量构建、`typecheck` 与 Vitest。
+- `.github/workflows/release.yml`：推送 `v*` 标签（或手动触发 `workflow_dispatch`）时先执行 `verify`（Go + TS 全量测试）门禁，通过后再使用锁定版本（`electron@45.5.0` / `electron-builder@26.18.0`）构建全部 6 平台 `agent-remote-node`、CLI+Web 便携包、macOS/Windows/Linux Electron 安装包及 SHA256 校验文件，并仅在发布步骤使用 `contents: write` 权限发布到 GitHub Releases：
 
 ```bash
 git tag v0.1.0

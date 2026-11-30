@@ -195,6 +195,122 @@ func TestWSSAuthProbeSpawnMcpAndReconnectReplay(t *testing.T) {
 	_ = ws2.WriteJSON(protocol.Frame{Ch: ready.Channel, Type: protocol.TypeSessionKill})
 }
 
+func TestOriginRejectionSessionOwnershipAndDetachedReaper(t *testing.T) {
+	srv := New(Config{
+		Auth: auth.New(auth.Config{
+			Mode: auth.ModeTailscaleServe,
+		}),
+		MaxSessions:        4,
+		DetachedSessionTTL: 120 * time.Millisecond,
+	})
+	defer srv.CloseAll()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/v1/ws"
+
+	// 1. Browser Origin header must be rejected on WebSocket upgrade
+	evilHeaders := http.Header{
+		"Tailscale-User-Login": []string{"alice@example.com"},
+		"Origin":               []string{"https://evil.example"},
+	}
+	_, resp, err := websocket.DefaultDialer.Dial(wsURL, evilHeaders)
+	if err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin browser websocket, got err=%v resp=%v", err, resp)
+	}
+
+	// 2. Alice spawns a session; Bob must NOT be able to write stdin, kill, or resume Alice's session
+	aliceHeaders := http.Header{"Tailscale-User-Login": []string{"alice@example.com"}}
+	bobHeaders := http.Header{"Tailscale-User-Login": []string{"bob@example.com"}}
+
+	wsAlice, _, err := websocket.DefaultDialer.Dial(wsURL, aliceHeaders)
+	if err != nil {
+		t.Fatalf("alice dial: %v", err)
+	}
+	defer wsAlice.Close()
+	var hello protocol.Frame
+	_ = wsAlice.ReadJSON(&hello)
+
+	wsBob, _, err := websocket.DefaultDialer.Dial(wsURL, bobHeaders)
+	if err != nil {
+		t.Fatalf("bob dial: %v", err)
+	}
+	defer wsBob.Close()
+	_ = wsBob.ReadJSON(&hello)
+
+	if err := wsAlice.WriteJSON(protocol.Frame{
+		Ch:   0,
+		ID:   "spawn-alice",
+		Type: protocol.TypeSpawnSession,
+		Payload: protocol.MustMarshalPayload(protocol.SpawnSessionPayload{
+			SessionID: "alice-sess-1",
+			Agent:     "antigravity",
+			Command:   "cat",
+		}),
+	}); err != nil {
+		t.Fatalf("alice spawn: %v", err)
+	}
+	var readyFrame protocol.Frame
+	if err := wsAlice.ReadJSON(&readyFrame); err != nil || readyFrame.Type != protocol.TypeSessionReady {
+		t.Fatalf("expected session_ready, got %+v err=%v", readyFrame, err)
+	}
+	var ready protocol.SessionReadyPayload
+	_ = json.Unmarshal(readyFrame.Payload, &ready)
+
+	// Bob tries to write stdin to Alice's channel -> must get error frame
+	_ = wsBob.WriteJSON(protocol.Frame{
+		Ch:      ready.Channel,
+		Type:    protocol.TypeSessionStdin,
+		Payload: protocol.MustMarshalPayload(protocol.StreamChunkPayload{Data: "hijack\n"}),
+	})
+	var bobErr protocol.Frame
+	if err := wsBob.ReadJSON(&bobErr); err != nil || bobErr.Type != protocol.TypeError {
+		t.Fatalf("expected error frame for cross-owner stdin, got %+v err=%v", bobErr, err)
+	}
+
+	// Bob tries to kill Alice's channel -> must get error frame
+	_ = wsBob.WriteJSON(protocol.Frame{
+		Ch:   ready.Channel,
+		Type: protocol.TypeSessionKill,
+	})
+	if err := wsBob.ReadJSON(&bobErr); err != nil || bobErr.Type != protocol.TypeError {
+		t.Fatalf("expected error frame for cross-owner kill, got %+v err=%v", bobErr, err)
+	}
+
+	// Bob tries to resume Alice's session -> must get error frame
+	_ = wsBob.WriteJSON(protocol.Frame{
+		Ch:   0,
+		ID:   "bob-resume",
+		Type: protocol.TypeSessionResume,
+		Payload: protocol.MustMarshalPayload(protocol.SessionResumePayload{
+			SessionID:  "alice-sess-1",
+			LastAckSeq: 0,
+		}),
+	})
+	if err := wsBob.ReadJSON(&bobErr); err != nil || bobErr.Type != protocol.TypeError {
+		t.Fatalf("expected error frame for cross-owner resume, got %+v err=%v", bobErr, err)
+	}
+
+	// 3. Alice disconnects -> detached session should be reaped after DetachedSessionTTL
+	_ = wsAlice.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		srv.mu.Lock()
+		remaining := len(srv.sessions)
+		srv.mu.Unlock()
+		if remaining == 0 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	srv.mu.Lock()
+	remaining := len(srv.sessions)
+	srv.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected detached session to be reaped, %d remaining", remaining)
+	}
+}
+
 func TestApplyEphemeralIsolation(t *testing.T) {
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)

@@ -54,6 +54,7 @@ export interface AppLike {
 
 export interface HubHandle {
   url: string;
+  authUrl?: string;
   close(): Promise<void>;
 }
 
@@ -73,6 +74,7 @@ export interface DesktopLifecycleDeps {
   loadNativeImageFromBuffer: (buffer: Buffer) => NativeImageLike;
   openExternal: (url: string) => Promise<void> | void;
   notify?: (options: { title: string; body: string }) => void;
+  onStartupError?: (err: unknown) => void;
   logger?: { warn: (...args: unknown[]) => void };
   shutdownTimeoutMs?: number;
   forceExitGraceMs?: number;
@@ -250,7 +252,7 @@ export function createDesktopLifecycle(
     }
 
     if (hub?.url) {
-      const targetUrl = hub.url;
+      const targetUrl = hub.authUrl ?? hub.url;
       items.push({
         label: strings.openInBrowser,
         click: () => {
@@ -334,7 +336,7 @@ export function createDesktopLifecycle(
       });
 
       setupTray();
-      await win.loadURL(hub.url);
+      await win.loadURL(hub.authUrl ?? hub.url);
       refreshTrayMenu();
     })().finally(() => {
       windowCreationPromise = undefined;
@@ -523,6 +525,7 @@ export function createDesktopLifecycle(
       })
       .catch((err) => {
         deps.logger?.warn?.("[agent-remote] Failed to start desktop workbench:", err);
+        deps.onStartupError?.(err);
       });
   };
 

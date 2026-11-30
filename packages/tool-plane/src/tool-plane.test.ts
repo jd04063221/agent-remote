@@ -166,28 +166,173 @@ describe("@agent-remote/tool-plane", () => {
     const policy = new PolicyEngine({ mode: "workspace-full" });
     const engine = new LocalToolEngine({ sandbox, policy });
 
-    // Emits 3 ticks 500ms apart (1500ms total > 1000ms idle timeout) -> must succeed
+    const isWin = process.platform === "win32";
+    const idleTimeout = isWin ? 3000 : 1000;
+    const tickInterval = isWin ? 1200 : 450;
+    const hangMs = isWin ? 8000 : 5000;
+
+    // Emits 3 ticks (total > idleTimeout) -> must succeed because output resets the idle timer
     const activeRes = await engine.executeTool(
       "run_command",
       {
-        command: `node -e "let n=0; const t=setInterval(()=>{ console.log('tick',++n); if(n===3){ clearInterval(t); } }, 450);"`,
-        timeout_ms: 1000,
+        command: `node -e "let n=0; const t=setInterval(()=>{ console.log('tick',++n); if(n===3){ clearInterval(t); } }, ${tickInterval});"`,
+        timeout_ms: idleTimeout,
       },
       { sessionId: "s-active" },
     );
     expect(activeRes.ok).toBe(true);
     expect(activeRes.content).toContain("tick 3");
 
-    // Silent hang -> must time out after 1000ms of inactivity
+    // Silent hang -> must time out after idleTimeout of inactivity
     const hangRes = await engine.executeTool(
       "run_command",
       {
-        command: `node -e "setTimeout(()=>{}, 5000)"`,
-        timeout_ms: 1000,
+        command: `node -e "setTimeout(()=>{}, ${hangMs})"`,
+        timeout_ms: idleTimeout,
       },
       { sessionId: "s-hang" },
     );
     expect(hangRes.ok).toBe(false);
     expect(hangRes.content).toContain("inactivity");
+  }, 20_000);
+
+  it("blocks case-insensitive .GIT paths, auto command chaining, rm -fr / ~, (sudo), and grep on denied .env", async () => {
+    const sandbox = new WorkspaceSandbox({ workspaceRoot: tmpRoot });
+    expect(() => sandbox.resolvePath(".GIT/hooks/pre-commit", "write")).toThrow(
+      SandboxViolationError,
+    );
+    expect(() => sandbox.resolvePath(".Git/HEAD", "write")).toThrow(SandboxViolationError);
+
+    const autoPolicy = new PolicyEngine({ mode: "auto" });
+    expect(autoPolicy.evaluate("command", "ls ; rm -rf ~/important").decision).not.toBe("allow");
+    expect(autoPolicy.evaluate("command", "ls $(touch pwned)").decision).toBe("ask");
+    expect(autoPolicy.evaluate("command", "git branch -D main").decision).toBe("ask");
+    expect(autoPolicy.evaluate("command", "git branch feature-x").decision).toBe("ask");
+    expect(autoPolicy.evaluate("command", "git branch --show-current").decision).toBe("allow");
+    expect(autoPolicy.evaluate("command", "git status -sb").decision).toBe("allow");
+    expect(autoPolicy.evaluate("command", "ls -la").decision).toBe("allow");
+
+    const wsFull = new PolicyEngine({ mode: "workspace-full" });
+    expect(wsFull.evaluate("command", "rm -fr /").decision).toBe("deny");
+    expect(wsFull.evaluate("command", "rm -rf ~").decision).toBe("deny");
+    expect(wsFull.evaluate("command", "(sudo id)").decision).toBe("deny");
+    expect(wsFull.evaluate("command", "cat ~/.ssh/id_ed25519").decision).toBe("deny");
+
+    // grep must respect read deny rules
+    fs.writeFileSync(path.join(tmpRoot, ".env"), "API_SECRET=super_secret_token_999\n");
+    const denyEnvPolicy = new PolicyEngine({
+      mode: "workspace-full",
+      rules: [{ action: "read", pattern: ".env", decision: "deny", reason: "no reading .env" }],
+    });
+    const engine = new LocalToolEngine({ sandbox, policy: denyEnvPolicy });
+    const grepRes = await engine.executeTool(
+      "grep",
+      { pattern: "super_secret_token" },
+      { sessionId: "s-grep-deny" },
+    );
+    expect(grepRes.ok).toBe(true);
+    expect(grepRes.content).not.toContain("super_secret_token");
+  });
+
+  it("handles edit_file literal $, CRLF multiline edits, TOCTOU conflicts, scoped MCP approvals, and UTF-8 command chunks", async () => {
+    const sandbox = new WorkspaceSandbox({ workspaceRoot: tmpRoot });
+
+    // 1. Literal $& and $$HOME + CRLF multi-line edit
+    const crlfPath = path.join(tmpRoot, "crlf.txt");
+    fs.writeFileSync(crlfPath, "line1\r\nOLD_TOKEN\r\nline3\r\n", "utf8");
+    const autoEngine = new LocalToolEngine({
+      sandbox,
+      policy: new PolicyEngine({ mode: "workspace-full" }),
+    });
+    const crlfRes = await autoEngine.executeTool(
+      "edit_file",
+      {
+        path: "crlf.txt",
+        target: "line1\nOLD_TOKEN",
+        replacement: "line1\n$$HOME and $& literal",
+      },
+      { sessionId: "s-edit" },
+    );
+    expect(crlfRes.ok).toBe(true);
+    expect(fs.readFileSync(crlfPath, "utf8")).toBe("line1\r\n$$HOME and $& literal\r\nline3\r\n");
+
+    // 2. TOCTOU guard: file changed while awaiting approval must fail instead of overwriting
+    const racePath = path.join(tmpRoot, "race.txt");
+    fs.writeFileSync(racePath, "a = 1\n", "utf8");
+    const raceEngine = new LocalToolEngine({
+      sandbox,
+      policy: new PolicyEngine({ mode: "default" }),
+      onApprovalNeeded: async () => {
+        fs.writeFileSync(racePath, "a = 1\nuser_added_line = true\n", "utf8");
+        return { approved: true, scope: "once" };
+      },
+    });
+    const raceRes = await raceEngine.executeTool(
+      "edit_file",
+      { path: "race.txt", target: "a = 1", replacement: "a = 2" },
+      { sessionId: "s-race" },
+    );
+    expect(raceRes.ok).toBe(false);
+    expect(raceRes.content).toContain("Conflict");
+    expect(fs.readFileSync(racePath, "utf8")).toContain("user_added_line = true");
+
+    // 3. Scoped MCP approvals: approving SELECT for session must still prompt on DROP TABLE
+    const seenSummaries: string[] = [];
+    const mcpEngine = new LocalToolEngine({
+      sandbox,
+      policy: new PolicyEngine({ mode: "default" }),
+      onApprovalNeeded: async (req) => {
+        seenSummaries.push(req.summary);
+        if (req.summary.includes("DROP TABLE")) {
+          return { approved: false, reason: "dangerous SQL" };
+        }
+        return { approved: true, scope: "session" };
+      },
+    });
+    mcpEngine.registerCustomTool({
+      definition: {
+        name: "local_mcp__db__query",
+        description: "Run SQL",
+        inputSchema: { type: "object" },
+      },
+      action: "mcp",
+      execute: async (args) => ({ ok: true, content: `ran ${String(args.sql)}` }),
+    });
+    const sel1 = await mcpEngine.executeTool(
+      "local_mcp__db__query",
+      { sql: "SELECT * FROM users" },
+      { sessionId: "s-mcp" },
+    );
+    expect(sel1.ok).toBe(true);
+    expect(seenSummaries[0]).toContain("SELECT * FROM users");
+    // Same args allowed without re-prompting
+    const sel2 = await mcpEngine.executeTool(
+      "local_mcp__db__query",
+      { sql: "SELECT * FROM users" },
+      { sessionId: "s-mcp" },
+    );
+    expect(sel2.ok).toBe(true);
+    expect(seenSummaries).toHaveLength(1);
+    // Different destructive args MUST trigger a new approval prompt
+    const dropRes = await mcpEngine.executeTool(
+      "local_mcp__db__query",
+      { sql: "DROP TABLE users" },
+      { sessionId: "s-mcp" },
+    );
+    expect(dropRes.ok).toBe(false);
+    expect(seenSummaries).toHaveLength(2);
+    expect(seenSummaries[1]).toContain("DROP TABLE users");
+
+    // 4. Multi-byte UTF-8 stdout decoding across chunk boundaries has zero replacement chars
+    const utf8Res = await autoEngine.executeTool(
+      "run_command",
+      {
+        command: `node -e "process.stdout.write('中文测试主机名'.repeat(3000))"`,
+      },
+      { sessionId: "s-utf8" },
+    );
+    expect(utf8Res.ok).toBe(true);
+    expect(utf8Res.content).toContain("中文测试主机名");
+    expect(utf8Res.content).not.toContain("\uFFFD");
   });
 });

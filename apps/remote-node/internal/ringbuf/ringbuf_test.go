@@ -29,4 +29,14 @@ func TestEventRingReplayAndEviction(t *testing.T) {
 	if len(replayed) != 1 || replayed[0].Seq != 5 {
 		t.Fatalf("unexpected replay after 4: %+v", replayed)
 	}
+
+	// Overflow gap detection: asking after seq 1 when earliest retained is seq 3 signals gap=true, dropped=1 (seq 2 evicted)
+	frames, gap, dropped := ring.ReplayAfterWithGap(1)
+	if !gap || dropped != 1 || len(frames) != 3 {
+		t.Fatalf("expected gap=true dropped=1 len=3, got gap=%v dropped=%d len=%d", gap, dropped, len(frames))
+	}
+	frames2, gap2, _ := ring.ReplayAfterWithGap(2)
+	if gap2 || len(frames2) != 3 {
+		t.Fatalf("expected no gap after seq 2, got gap=%v len=%d", gap2, len(frames2))
+	}
 }

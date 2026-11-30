@@ -4,6 +4,7 @@ import path from "node:path";
 import {
   app,
   BrowserWindow,
+  dialog,
   Menu,
   nativeImage,
   Notification,
@@ -30,7 +31,7 @@ async function listenWithRecovery(
   hub: AgentRemoteHub,
   preferredPort: number,
   allowEphemeralFallback: boolean,
-): Promise<{ url: string; port: number }> {
+): Promise<{ url: string; authUrl: string; port: number }> {
   try {
     return await hub.listen(preferredPort, "127.0.0.1");
   } catch (err) {
@@ -98,6 +99,7 @@ const lifecycle = createDesktopLifecycle({
       const started = await listenWithRecovery(hub, port, !explicitPort);
       return {
         url: started.url,
+        authUrl: started.authUrl,
         close: () => hub.close(),
       };
     } catch (err) {
@@ -142,7 +144,26 @@ const lifecycle = createDesktopLifecycle({
       new Notification({ title, body }).show();
     }
   },
+  onStartupError(err) {
+    const message = err instanceof Error ? err.message : String(err);
+    try {
+      dialog.showErrorBox(
+        "agent-remote failed to start",
+        `Unable to launch the local Hub or main window:\n\n${message}`,
+      );
+    } catch {
+      // ignore dialog errors in headless environments
+    }
+    app.exit(1);
+  },
   logger: console,
+});
+
+process.on("unhandledRejection", (reason) => {
+  console.error("[agent-remote desktop] Unhandled rejection:", reason);
+});
+process.on("uncaughtException", (err) => {
+  console.error("[agent-remote desktop] Uncaught exception:", err);
 });
 
 process.on("SIGINT", () => lifecycle.requestQuit());

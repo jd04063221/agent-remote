@@ -71,11 +71,12 @@ describe("Ed25519 keypair auth & LAN/VPN endpoint normalization", () => {
     expect(fromOpenSsh.publicKey).toContain("imported-laptop");
     expect(fromOpenSsh.privateKeyPem).toBe(kp.privateKeyPem);
 
-    // Signed Authorization header verifies with Node crypto.verify
+    // Signed Authorization header verifies with Node crypto.verify (bound to host + method + path)
     const header = buildEd25519AuthHeader(
       kp.privateKeyPem,
       "GET",
       "/v1/ws",
+      "192.168.1.50:19420",
       1_795_000_000,
       "0123456789abcdef0123456789abcdef",
     );
@@ -86,7 +87,7 @@ describe("Ed25519 keypair auth & LAN/VPN endpoint normalization", () => {
         .split(",")
         .map((p) => p.split("=")),
     );
-    const canonical = `agent-remote-auth-v1\nGET\n/v1/ws\n${params.ts}\n${params.nonce}\n${params.pub}`;
+    const canonical = `agent-remote-auth-v1\nGET\n192.168.1.50:19420\n/v1/ws\n${params.ts}\n${params.nonce}\n${params.pub}`;
     const ok = crypto.verify(
       null,
       Buffer.from(canonical, "utf8"),

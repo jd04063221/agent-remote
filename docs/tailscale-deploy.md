@@ -104,7 +104,7 @@ tailscale serve status
 
 ## 3. macOS 远端节点部署（LaunchAgent）
 
-macOS 推荐同样使用 `--auth-mode tailscale-serve`（`agent-remote-node` 在 macOS 上已原生支持从系统 Keychain 读取 Claude Code OAuth 额度，且自动搜索 `/opt/homebrew/bin`）。
+macOS 推荐同样使用 `--auth-mode tailscale-serve` 或 `--auth-mode pubkey`（`agent-remote-node` 在 macOS 上会自动搜索 `/opt/homebrew/bin`；出于账号安全已禁用任何读取系统 Keychain 消费级订阅 OAuth 凭据的行为）。
 
 1. 下载 `agent-remote-node-darwin-arm64`（Apple Silicon）或 `agent-remote-node-darwin-amd64`（Intel）：
    ```bash
@@ -154,13 +154,17 @@ chmod 600 ~/.config/agent-remote/node.env
 sudo systemctl restart agent-remote-node
 ```
 
-### 5.2 锁定仅允许指定 Tailnet 账号访问
+### 5.2 锁定访问白名单与多用户主机二次加固
 
 测通后，强烈建议在 `ExecStart` 中加上 `--allowed-users`（多个邮箱用英文逗号分隔）：
 
 ```ini
 ExecStart=/usr/local/bin/agent-remote-node --listen 127.0.0.1:19420 --auth-mode tailscale-serve --allowed-users your-email@example.com
 ```
+
+> **多用户远端主机安全提示**：`tailscale-serve` 模式通过回环 `Tailscale-User-Login` 头识别用户；如果远端机器存在其他不可信本地系统用户，建议在 `~/.config/agent-remote/node.env`（`chmod 600`）中同时设置 `AGENT_REMOTE_TOKEN=...` 作为二因子校验，或直接改用 `--auth-mode pubkey`（Ed25519 公私钥防重放签名）。
+>
+> Go 远端节点同时内置了以下安全与稳定性防线：默认拒绝携带浏览器 `Origin` 头的跨站 WebSocket 连接（仅在显式配置 `--allowed-origins` 时放行）、按认证身份隔离会话 `stdin`/`kill`/`resume` 操作权限，并默认在断线 10 分钟后自动回收失联会话（可通过 `--detached-session-ttl` 调整）。
 
 修改 unit 文件后重载生效：
 ```bash
@@ -174,7 +178,7 @@ sudo systemctl daemon-reload && sudo systemctl restart agent-remote-node
 ### 6.1 远端主机本机自检
 
 ```bash
-# 1. 回环健康检查（预期输出 {"ok":true,"version":"0.1.0"}）
+# 1. 回环健康检查（预期输出 {"ok":true,"version":"0.1.5a"}）
 curl -s http://127.0.0.1:19420/healthz && echo
 
 # 2. 经 Tailscale Serve 代理的 HTTPS 健康检查
@@ -194,8 +198,8 @@ ar doctor --endpoint "$ENDPOINT"
 # 2. 实时拉取远端可用模型与思考档位
 ar models --endpoint "$ENDPOINT" --agent antigravity
 
-# 3. 实时查询远端剩余额度/余额（按需替换 claude / codex / opencode）
-ar quota --endpoint "$ENDPOINT" --agent claude
+# 3. 实时查询远端剩余额度/余额（支持 codex 官方 RPC 或 opencode/droid 按量余额；claude/antigravity 已出于账号安全禁用 OAuth 探测）
+ar quota --endpoint "$ENDPOINT" --agent codex
 
 # 4. 启动交互式对话（思考在远端，读写文件和命令执行在你本地电脑）
 ar chat --endpoint "$ENDPOINT" --agent antigravity
@@ -203,7 +207,7 @@ ar chat --endpoint "$ENDPOINT" --agent antigravity
 
 ### 6.3 本地电脑 Web / Electron 图形界面联调
 
-1. 启动桌面客户端（从 Releases 下载 `.exe` / `.dmg` / `.AppImage`）或运行 `ar ui` 打开 `http://127.0.0.1:3775`（左上角可自由切换 **简体中文 / 繁體中文 / English / 日本語**）。
+1. 启动桌面客户端（从 Releases 下载 `.exe` / `.dmg` / `.AppImage`，自动携带认证令牌打开）或运行 `ar ui` 打开终端打印的认证链接 `http://127.0.0.1:3775/?token=<token>`（手动打开 `http://127.0.0.1:3775` 时在解锁页粘贴终端打印的 Hub API Token 即可；左上角可自由切换 **简体中文 / 繁體中文 / English / 日本語**）。
 2. 点击 **+ 主机** → 传输方式选 `Tailnet 直连 (WSS)` → 端点填 `wss://<你的主机名>.<你的tailnet>.ts.net/v1/ws` → 认证选 `Tailscale Serve` → 保存后点 **连接探测**。
 3. 点击 **+ Agent** → 绑定刚添加的主机，选择远端已安装的 CLI（如 `Antigravity CLI (agy)`）→ 保存后点 **拉取模型 ↻** 确认拉取成功。
 4. 点击 **+ 新建线程** → 填入本地项目目录（可勾选 Git Worktree 隔离或远端无痕模式）→ 发送「列出当前目录的文件并概述项目结构」，即可看到本地审批卡片、Diff 检视与实时流式输出。

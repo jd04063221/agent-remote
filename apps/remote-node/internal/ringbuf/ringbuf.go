@@ -43,8 +43,26 @@ func (r *EventRing) Append(frame protocol.Frame) protocol.Frame {
 }
 
 func (r *EventRing) ReplayAfter(lastAckSeq uint64) []protocol.Frame {
+	frames, _, _ := r.ReplayAfterWithGap(lastAckSeq)
+	return frames
+}
+
+// ReplayAfterWithGap returns frames newer than lastAckSeq and signals whether older
+// unacknowledged events were already evicted from the ring buffer.
+func (r *EventRing) ReplayAfterWithGap(lastAckSeq uint64) ([]protocol.Frame, bool, uint64) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+
+	if len(r.items) == 0 {
+		return nil, false, 0
+	}
+	oldestSeq := r.items[0].Seq
+	var gap bool
+	var dropped uint64
+	if oldestSeq > lastAckSeq+1 {
+		gap = true
+		dropped = oldestSeq - (lastAckSeq + 1)
+	}
 
 	out := make([]protocol.Frame, 0, len(r.items))
 	for _, f := range r.items {
@@ -52,7 +70,7 @@ func (r *EventRing) ReplayAfter(lastAckSeq uint64) []protocol.Frame {
 			out = append(out, f)
 		}
 	}
-	return out
+	return out, gap, dropped
 }
 
 func (r *EventRing) LatestSeq() uint64 {

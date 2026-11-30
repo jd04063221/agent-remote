@@ -134,11 +134,16 @@ describe("Live subagent streaming and guaranteed turn cancellation", () => {
     const fakeBin = path.join(tmp, "fake-acp.cjs");
     fs.writeFileSync(fakeBin, FAKE_ACP_AGENT, { mode: 0o755 });
 
-    const hub = new AgentRemoteHub({ dbPath: ":memory:" });
+    const hub = new AgentRemoteHub({
+      dbPath: ":memory:",
+      configPath: path.join(tmp, "no-config.toml"),
+    });
     const started = await hub.listen(0, "127.0.0.1");
 
     const wsEvents: Array<{ type: string; payload: Record<string, unknown> }> = [];
-    const ws = new WebSocket(`ws://127.0.0.1:${started.port}/ws`);
+    const ws = new WebSocket(`ws://127.0.0.1:${started.port}/ws`, {
+      headers: { Authorization: `Bearer ${started.authToken}` },
+    });
     await new Promise<void>((resolve, reject) => {
       ws.on("open", () => resolve());
       ws.on("error", reject);
@@ -224,7 +229,10 @@ describe("Live subagent streaming and guaranteed turn cancellation", () => {
         5000,
       );
 
-      const cancelRes = await fetch(`${started.url}/api/threads/${thr.id}/cancel`, { method: "POST" });
+      const cancelRes = await fetch(`${started.url}/api/threads/${thr.id}/cancel`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${started.authToken}` },
+      });
       expect(cancelRes.status).toBe(200);
 
       // Must transition back to idle cleanly within grace period (< 3s)

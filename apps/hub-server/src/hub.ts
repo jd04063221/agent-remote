@@ -10,9 +10,9 @@ const execFileAsync = promisify(execFile);
 
 import {
   buildQuotaSaverGuidance,
+  compileConfiguredPermissionRules,
   formatLocalHistoryContext,
   loadAgentRemoteConfig,
-  parsePermissionRuleExpr,
   resolveEffortForModel,
   type AgentRemoteConfig,
 } from "@agent-remote/core";
@@ -147,6 +147,7 @@ function resolveHubAppVersion(): string {
 export class AgentRemoteHub {
   readonly store: HubStore;
   readonly config: AgentRemoteConfig;
+  readonly authToken: string;
   private readonly webDistDir?: string;
   private readonly appVersion: string;
 
@@ -159,68 +160,84 @@ export class AgentRemoteHub {
     string,
     { threadId: string; request: ApprovalRequest; resolve: (o: ApprovalOutcome) => void }
   >();
+  private readonly streamBuffers = new Map<
+    string,
+    { kind: "text_delta" | "thought_delta"; text: string; timer?: NodeJS.Timeout }
+  >();
+  private transientEventSeq = 0;
   private readonly uiSockets = new Set<WebSocket>();
 
   private httpServer?: http.Server;
   private wss?: WebSocketServer;
+  private boundHost = "127.0.0.1";
+  private boundPort = 0;
   private closed = false;
 
-  constructor(options: { dbPath: string; webDistDir?: string; configPath?: string }) {
+  constructor(options: {
+    dbPath: string;
+    webDistDir?: string;
+    configPath?: string;
+    authToken?: string;
+  }) {
     this.store = new HubStore(options.dbPath);
     this.webDistDir = options.webDistDir;
     this.appVersion = resolveHubAppVersion();
+    this.authToken =
+      options.authToken?.trim() ||
+      process.env.AGENT_REMOTE_HUB_TOKEN?.trim() ||
+      crypto.randomBytes(32).toString("hex");
     this.config = loadAgentRemoteConfig({ globalPath: options.configPath });
     this.hydrateFromConfig(this.config);
+    // Crash recovery: reset threads stuck in running/waiting_approval from a crashed previous run
+    this.store.resetStaleActiveThreads();
   }
 
   private hydrateFromConfig(cfg: AgentRemoteConfig): void {
     for (const [id, h] of Object.entries(cfg.hosts)) {
-      if (!this.store.getHost(id)) {
-        let privateKeyPem = h.private_key_pem?.trim() || undefined;
-        let publicKey = h.public_key?.trim() || undefined;
-        if (!privateKeyPem && h.private_key_path?.trim()) {
-          try {
-            privateKeyPem = fs.readFileSync(h.private_key_path.trim(), "utf8");
-          } catch {
-            // ignore missing key file on startup
-          }
+      const existing = this.store.getHost(id);
+      let privateKeyPem = h.private_key_pem?.trim() || undefined;
+      let publicKey = h.public_key?.trim() || undefined;
+      if (!privateKeyPem && h.private_key_path?.trim()) {
+        try {
+          privateKeyPem = fs.readFileSync(h.private_key_path.trim(), "utf8");
+        } catch {
+          // ignore missing key file on startup
         }
-        if (privateKeyPem) {
-          try {
-            const derived = deriveEd25519PublicKey(privateKeyPem, h.name ?? id);
-            privateKeyPem = derived.privateKeyPem;
-            publicKey = publicKey || derived.publicKey;
-          } catch {
-            // keep raw config value if unparseable
-          }
-        }
-        this.store.upsertHost({
-          id,
-          name: h.name ?? id,
-          transport: h.transport,
-          endpoint:
-            h.transport === "tailnet-direct" ? normalizeTailnetEndpoint(h.endpoint) : h.endpoint,
-          authMode: h.auth,
-          bearerToken: h.bearer_token,
-          privateKeyPem,
-          publicKey,
-          sshTarget: h.ssh_target,
-          maxSessions: h.max_concurrent_sessions,
-        });
       }
+      if (privateKeyPem) {
+        try {
+          const derived = deriveEd25519PublicKey(privateKeyPem, h.name ?? id);
+          privateKeyPem = derived.privateKeyPem;
+          publicKey = publicKey || derived.publicKey;
+        } catch {
+          // keep raw config value if unparseable
+        }
+      }
+      this.store.upsertHost({
+        id,
+        name: h.name ?? existing?.name ?? id,
+        transport: h.transport,
+        endpoint:
+          h.transport === "tailnet-direct" ? normalizeTailnetEndpoint(h.endpoint) : h.endpoint,
+        authMode: h.auth,
+        bearerToken: h.bearer_token ?? existing?.bearerToken,
+        privateKeyPem: privateKeyPem ?? existing?.privateKeyPem,
+        publicKey: publicKey ?? existing?.publicKey,
+        sshTarget: h.ssh_target ?? existing?.sshTarget,
+        maxSessions: h.max_concurrent_sessions,
+      });
     }
     for (const [id, p] of Object.entries(cfg.profiles)) {
-      if (!this.store.getProfile(id)) {
-        this.store.upsertProfile({
-          id,
-          name: p.name ?? id,
-          hostId: p.host,
-          agent: p.agent,
-          remoteBin: p.remote_bin,
-          defaultModel: p.default_model,
-          defaultEffort: p.default_effort,
-        });
-      }
+      const existing = this.store.getProfile(id);
+      this.store.upsertProfile({
+        id,
+        name: p.name ?? existing?.name ?? id,
+        hostId: p.host,
+        agent: p.agent,
+        remoteBin: p.remote_bin ?? existing?.remoteBin,
+        defaultModel: p.default_model ?? existing?.defaultModel,
+        defaultEffort: p.default_effort ?? existing?.defaultEffort,
+      });
     }
     for (const [name, s] of Object.entries(cfg.subagents)) {
       this.store.upsertBlueprint({
@@ -238,23 +255,136 @@ export class AgentRemoteHub {
   }
 
   private buildConfiguredPolicyRules(): PolicyRule[] {
-    const rules: PolicyRule[] = [];
-    for (const expr of this.config.permissions.deny) {
-      const r = parsePermissionRuleExpr(expr, "deny");
-      if (r) rules.push(r);
-    }
-    for (const expr of this.config.permissions.ask) {
-      const r = parsePermissionRuleExpr(expr, "ask");
-      if (r) rules.push(r);
-    }
-    for (const expr of this.config.permissions.allow) {
-      const r = parsePermissionRuleExpr(expr, "allow");
-      if (r) rules.push(r);
-    }
-    return rules;
+    return compileConfiguredPermissionRules(this.config.permissions);
   }
 
-  async listen(port = 3775, host = "127.0.0.1"): Promise<{ url: string; port: number }> {
+  private bufferStreamEvent(
+    threadId: string,
+    kind: "text_delta" | "thought_delta",
+    text: string,
+  ): void {
+    if (!text || !this.store.threadExists(threadId)) return;
+    // Broadcast immediately so UI streams smoothly without waiting for SQLite flush
+    this.broadcast({
+      type: "thread_event",
+      payload: {
+        id: -(++this.transientEventSeq),
+        threadId,
+        kind,
+        payload: { type: kind, text },
+        createdAt: new Date().toISOString(),
+      },
+    });
+
+    const cur = this.streamBuffers.get(threadId);
+    if (cur && cur.kind !== kind) {
+      this.flushStreamBuffer(threadId);
+    }
+    const active = this.streamBuffers.get(threadId);
+    if (active) {
+      active.text += text;
+      if (active.text.length >= 4096) {
+        this.flushStreamBuffer(threadId);
+      }
+      return;
+    }
+    const entry: { kind: "text_delta" | "thought_delta"; text: string; timer?: NodeJS.Timeout } = {
+      kind,
+      text,
+    };
+    entry.timer = setTimeout(() => {
+      this.flushStreamBuffer(threadId);
+    }, 500);
+    entry.timer.unref?.();
+    this.streamBuffers.set(threadId, entry);
+  }
+
+  private flushStreamBuffer(threadId: string): void {
+    const entry = this.streamBuffers.get(threadId);
+    if (!entry) return;
+    this.streamBuffers.delete(threadId);
+    if (entry.timer) clearTimeout(entry.timer);
+    if (!entry.text || !this.store.threadExists(threadId)) return;
+    this.store.appendEvent(threadId, entry.kind, { type: entry.kind, text: entry.text });
+  }
+
+  private discardStreamBuffer(threadId: string): void {
+    const entry = this.streamBuffers.get(threadId);
+    if (!entry) return;
+    this.streamBuffers.delete(threadId);
+    if (entry.timer) clearTimeout(entry.timer);
+  }
+
+  private appendAndBroadcastEventIfExists(
+    threadId: string,
+    kind: string,
+    payload: Record<string, unknown>,
+  ): void {
+    this.flushStreamBuffer(threadId);
+    if (!this.store.threadExists(threadId)) return;
+    const ev = this.store.appendEvent(threadId, kind, payload);
+    this.broadcast({ type: "thread_event", payload: ev });
+  }
+
+  private async requestThreadApproval(
+    threadId: string,
+    req: ApprovalRequest,
+    options?: { subagentName?: string; signal?: () => AbortSignal | undefined },
+  ): Promise<ApprovalOutcome> {
+    if (options?.signal?.()?.aborted || !this.store.threadExists(threadId)) {
+      return { approved: false, reason: "Cancelled by user" };
+    }
+    const enriched: ApprovalRequest = {
+      ...req,
+      threadId,
+      ...(options?.subagentName
+        ? {
+            subagentName: options.subagentName,
+            summary: `[subagent:${options.subagentName}] ${req.summary}`,
+          }
+        : {}),
+    };
+
+    const waitingThread = this.store.updateThreadStatus(threadId, "waiting_approval");
+    if (waitingThread) {
+      this.broadcast({ type: "thread_updated", payload: waitingThread });
+    }
+    this.broadcast({ type: "approval_requested", payload: enriched });
+
+    return await new Promise<ApprovalOutcome>((resolve) => {
+      this.pendingApprovals.set(enriched.id, {
+        threadId,
+        request: enriched,
+        resolve: (outcome) => {
+          const hasOtherPending = Array.from(this.pendingApprovals.values()).some(
+            (p) => p.threadId === threadId,
+          );
+          if (!hasOtherPending) {
+            const activeTurn = this.activeTurns.get(threadId);
+            const nextStatus = activeTurn && !activeTurn.cancelled ? "running" : "idle";
+            const updated = this.store.updateThreadStatus(threadId, nextStatus);
+            if (updated) {
+              this.broadcast({ type: "thread_updated", payload: updated });
+            }
+          }
+          resolve(outcome);
+        },
+      });
+    });
+  }
+
+  private teardownRuntimesForHost(hostId: string): void {
+    for (const [tid, rt] of Array.from(this.runtimes.entries())) {
+      if (rt.hostId === hostId) {
+        this.teardownRuntime(tid);
+      }
+    }
+  }
+
+  async listen(
+    port = 3775,
+    host = "127.0.0.1",
+  ): Promise<{ url: string; authUrl: string; port: number; authToken: string }> {
     const server = http.createServer((req, res) => {
       void this.handleHttp(req, res);
     });
@@ -282,21 +412,170 @@ export class AgentRemoteHub {
       throw err;
     }
 
-    const wss = new WebSocketServer({ server, path: "/ws" });
+    const addr = server.address();
+    const actualPort = typeof addr === "object" && addr ? addr.port : port;
+    this.boundHost = host;
+    this.boundPort = actualPort;
+
+    const wss = new WebSocketServer({ noServer: true });
     wss.on("error", () => {
       // Prevent late socket/server errors from crashing the Hub process
     });
     wss.on("connection", (ws) => {
       this.uiSockets.add(ws);
-      ws.send(JSON.stringify({ type: "state_snapshot", payload: this.getFullState() }));
+      ws.on("error", () => {
+        this.uiSockets.delete(ws);
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+      });
       ws.on("close", () => this.uiSockets.delete(ws));
+      try {
+        ws.send(JSON.stringify({ type: "state_snapshot", payload: this.getFullState() }));
+      } catch {
+        this.uiSockets.delete(ws);
+      }
+    });
+
+    server.on("upgrade", (req, socket, head) => {
+      try {
+        const url = new URL(req.url ?? "/", `http://127.0.0.1:${this.boundPort}`);
+        if (url.pathname !== "/ws") {
+          socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        if (!this.isAllowedHostHeader(req.headers.host)) {
+          socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        if (!this.isAllowedOriginHeader(req.headers.origin)) {
+          socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        if (!this.isRequestAuthorized(req, url)) {
+          socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          wss.emit("connection", ws, req);
+        });
+      } catch {
+        try {
+          socket.destroy();
+        } catch {
+          // ignore
+        }
+      }
     });
 
     this.httpServer = server;
     this.wss = wss;
-    const addr = server.address();
-    const actualPort = typeof addr === "object" && addr ? addr.port : port;
-    return { url: `http://${host}:${actualPort}`, port: actualPort };
+    const displayHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+    const url = `http://${displayHost}:${actualPort}`;
+    return {
+      url,
+      authUrl: `${url}/?token=${encodeURIComponent(this.authToken)}`,
+      port: actualPort,
+      authToken: this.authToken,
+    };
+  }
+
+  private constantTimeTokenEquals(candidate?: string): boolean {
+    if (!candidate) return false;
+    const a = Buffer.from(candidate, "utf8");
+    const b = Buffer.from(this.authToken, "utf8");
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
+  private isAllowedHostHeader(hostHeader: string | undefined): boolean {
+    if (!hostHeader) return false;
+    const raw = hostHeader.trim().toLowerCase();
+    if (!raw || raw.includes("/") || raw.includes(" ") || raw.includes("@")) return false;
+
+    const portSuffix = `:${this.boundPort}`;
+    const hasExplicitPort = raw.startsWith("[")
+      ? raw.includes("]:")
+      : raw.includes(":");
+    const hostWithoutPort = raw.startsWith("[")
+      ? raw.replace(/:\d+$/, "")
+      : raw.replace(/:\d+$/, "");
+    if (hasExplicitPort && !raw.endsWith(portSuffix)) {
+      return false;
+    }
+
+    if (
+      hostWithoutPort === "127.0.0.1" ||
+      hostWithoutPort === "localhost" ||
+      hostWithoutPort === "[::1]"
+    ) {
+      return true;
+    }
+
+    const boundLower = this.boundHost.toLowerCase();
+    if (boundLower !== "127.0.0.1" && boundLower !== "localhost" && boundLower !== "::1") {
+      if (boundLower === "0.0.0.0" || boundLower === "::") {
+        // When explicitly bound to all interfaces, allow IP literals (LAN/VPN) and configured hosts
+        if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostWithoutPort) || /^\[[0-9a-f:]+\]$/.test(hostWithoutPort)) {
+          return true;
+        }
+      } else if (hostWithoutPort === boundLower || hostWithoutPort === `[${boundLower}]`) {
+        return true;
+      }
+    }
+
+    const extraHosts = (process.env.AGENT_REMOTE_ALLOWED_HOSTS ?? "")
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    return extraHosts.includes(hostWithoutPort);
+  }
+
+  private isAllowedOriginHeader(originHeader: string | undefined): boolean {
+    if (!originHeader) return true;
+    try {
+      const parsed = new URL(originHeader);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+      return this.isAllowedHostHeader(parsed.host);
+    } catch {
+      return false;
+    }
+  }
+
+  private extractSessionCookie(req: http.IncomingMessage): string | undefined {
+    const cookieHeader = req.headers.cookie;
+    if (!cookieHeader) return undefined;
+    for (const part of cookieHeader.split(";")) {
+      const idx = part.indexOf("=");
+      if (idx <= 0) continue;
+      const k = part.slice(0, idx).trim();
+      if (k === "ar_session") {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      }
+    }
+    return undefined;
+  }
+
+  private isRequestAuthorized(req: http.IncomingMessage, url: URL): boolean {
+    const authHeader = req.headers.authorization?.trim();
+    if (authHeader && authHeader.toLowerCase().startsWith("bearer ")) {
+      if (this.constantTimeTokenEquals(authHeader.slice(7).trim())) {
+        return true;
+      }
+    }
+    if (this.constantTimeTokenEquals(this.extractSessionCookie(req))) {
+      return true;
+    }
+    const qToken = url.searchParams.get("token")?.trim();
+    if (qToken && this.constantTimeTokenEquals(qToken)) {
+      return true;
+    }
+    return false;
   }
 
   async close(): Promise<void> {
@@ -378,6 +657,9 @@ export class AgentRemoteHub {
       });
     }
 
+    for (const tid of Array.from(this.streamBuffers.keys())) {
+      this.flushStreamBuffer(tid);
+    }
     for (const client of this.clients.values()) {
       try {
         client.close();
@@ -463,6 +745,7 @@ export class AgentRemoteHub {
 
     let client = this.clients.get(hostId);
     if (client && client.endpoint !== normalizedEndpoint) {
+      this.teardownRuntimesForHost(hostId);
       client.close();
       this.clients.delete(hostId);
       client = undefined;
@@ -497,6 +780,7 @@ export class AgentRemoteHub {
       return probe;
     } catch (err) {
       if (!client.isConnected()) {
+        this.teardownRuntimesForHost(hostId);
         client.close();
         this.clients.delete(hostId);
       }
@@ -542,6 +826,25 @@ export class AgentRemoteHub {
       this.store.upsertCatalog(snapshot);
       this.broadcast({ type: "catalog_updated", payload: snapshot });
       return snapshot;
+    }
+
+    // SSH hosts do not run agent-remote-node; never fall through to probing the local machine!
+    if (host.transport !== "local") {
+      if (profile.agent === "claude") {
+        const snapshot: CatalogSnapshot = {
+          hostId: host.id,
+          profileId: profile.id,
+          agent: "claude",
+          models: getClaudeFallbackModels(),
+          fetchedAt: new Date().toISOString(),
+        };
+        this.store.upsertCatalog(snapshot);
+        this.broadcast({ type: "catalog_updated", payload: snapshot });
+        return snapshot;
+      }
+      throw new Error(
+        `Model catalog refresh is not supported for ${host.transport} hosts without agent-remote-node; start a session to discover models dynamically or switch the host to tailnet-direct.`,
+      );
     }
 
     // Local host mode: prefer official CLI `models` subcommand for Antigravity to avoid
@@ -868,6 +1171,7 @@ export class AgentRemoteHub {
   }
 
   private teardownRuntime(threadId: string): void {
+    this.flushStreamBuffer(threadId);
     const rt = this.runtimes.get(threadId);
     if (!rt) return;
     this.runtimes.delete(threadId);
@@ -905,10 +1209,10 @@ export class AgentRemoteHub {
       }
       const existing = this.store.getThread(threadId);
       if (existing && (existing.status === "running" || existing.status === "waiting_approval")) {
-        existing.status = "idle";
-        existing.updatedAt = new Date().toISOString();
-        this.store.upsertThread(existing);
-        this.broadcast({ type: "thread_updated", payload: existing });
+        const updated = this.store.updateThreadStatus(threadId, "idle");
+        if (updated) {
+          this.broadcast({ type: "thread_updated", payload: updated });
+        }
       }
       return;
     }
@@ -973,6 +1277,10 @@ export class AgentRemoteHub {
     for (const cat of this.store.listCatalogs()) {
       catalogsByProfile[cat.profileId] = cat;
     }
+    const profilesById: Record<string, { hostId: string }> = {};
+    for (const p of this.store.listProfiles()) {
+      profilesById[p.id] = { hostId: p.hostId };
+    }
     const plans = resolveSubagentPlans({
       parentHostId: thread.hostId,
       parentProfileId: profile.id,
@@ -981,6 +1289,7 @@ export class AgentRemoteHub {
       blueprints,
       overrides: thread.subagentOverrides,
       catalogsByProfile,
+      profilesById,
     });
     const federated = plans
       .filter((p) => p.enabled && p.track === "federated")
@@ -999,17 +1308,20 @@ export class AgentRemoteHub {
   }
 
   private async runPromptTurn(
-    thread: ThreadRecord,
+    initialThread: ThreadRecord,
     prompt: string,
     turn: ActiveTurn,
   ): Promise<void> {
+    const threadId = initialThread.id;
     try {
       if (turn.cancelled) throw new TurnCancelledError();
-      const rt = await this.ensureRuntime(thread, turn);
+      const freshThread = this.store.getThread(threadId) ?? initialThread;
+      const rt = await this.ensureRuntime(freshThread, turn);
       if (turn.cancelled) throw new TurnCancelledError();
 
       rt.abortController = turn.abortController;
-      const effectiveMode = (thread.mode as PermissionMode) || "default";
+      const currentThread = this.store.getThread(threadId) ?? freshThread;
+      const effectiveMode = (currentThread.mode as PermissionMode) || "default";
       rt.policy.setMode(effectiveMode);
       rt.engine.sandbox.setAllowOutsideWorkspace(effectiveMode === "full-access");
       rt.turnReceivedExactUsage = false;
@@ -1020,9 +1332,9 @@ export class AgentRemoteHub {
         prefixParts.push(rt.pendingHistoryPrefix);
         rt.pendingHistoryPrefix = undefined;
       }
-      const latestProfile = this.store.getProfile(thread.profileId);
+      const latestProfile = this.store.getProfile(currentThread.profileId);
       if (latestProfile) {
-        const liveGuidance = this.buildDelegationGuidanceForThread(thread, latestProfile);
+        const liveGuidance = this.buildDelegationGuidanceForThread(currentThread, latestProfile);
         if (liveGuidance && liveGuidance !== rt.lastDelegationGuidance) {
           prefixParts.push(liveGuidance);
           rt.lastDelegationGuidance = liveGuidance;
@@ -1032,11 +1344,16 @@ export class AgentRemoteHub {
         prefixParts.length > 0 ? `${prefixParts.join("\n\n")}\n\n${prompt}` : prompt;
 
       const resolvedTurn = this.resolveModelAndEffortForProfile(
-        thread.hostId,
-        thread.profileId,
-        thread.model,
-        thread.effort,
+        currentThread.hostId,
+        currentThread.profileId,
+        currentThread.model,
+        currentThread.effort,
       );
+      if (resolvedTurn.warning) {
+        this.appendAndBroadcastEventIfExists(threadId, "system_notice", {
+          message: resolvedTurn.warning,
+        });
+      }
 
       await new Promise<void>((resolve, reject) => {
         let settled = false;
@@ -1069,43 +1386,53 @@ export class AgentRemoteHub {
         throw new TurnCancelledError();
       }
 
-      if (!thread.ephemeralRemote) {
+      this.flushStreamBuffer(threadId);
+      if (!this.store.threadExists(threadId)) return;
+
+      const latest = this.store.getThread(threadId);
+      if (latest && !latest.ephemeralRemote) {
         const rsid = rt.driver.getRemoteSessionId?.();
-        if (rsid && rsid !== thread.remoteSessionId) {
-          thread.remoteSessionId = rsid;
+        if (rsid && rsid !== latest.remoteSessionId) {
+          this.store.updateThreadRemoteSession(threadId, rsid);
         }
       }
 
       // Fall back to lightweight token estimate only when backend did not emit exact usage_delta
       if (!rt.turnReceivedExactUsage) {
-        thread.usage.mainInputTokens += Math.ceil(prompt.length / 4);
-        thread.usage.mainOutputTokens += rt.turnEstimatedOutputTokens;
+        this.store.addThreadUsage(threadId, {
+          mainInputTokens: Math.ceil(prompt.length / 4),
+          mainOutputTokens: rt.turnEstimatedOutputTokens,
+        });
       }
-      thread.status = "idle";
-      thread.updatedAt = new Date().toISOString();
-      this.store.upsertThread(thread);
-      const doneEv = this.store.appendEvent(thread.id, "turn_completed", { stopReason: "end_turn" });
-      this.broadcast({ type: "thread_event", payload: doneEv });
-      this.broadcast({ type: "thread_updated", payload: thread });
+      if (this.activeTurns.get(threadId) === turn) {
+        const updated = this.store.updateThreadStatus(threadId, "idle");
+        this.appendAndBroadcastEventIfExists(threadId, "turn_completed", {
+          stopReason: "end_turn",
+        });
+        if (updated) {
+          this.broadcast({ type: "thread_updated", payload: updated });
+        }
+      }
     } catch (err) {
+      this.flushStreamBuffer(threadId);
+      if (!this.store.threadExists(threadId)) return;
+      const isCurrentTurn = this.activeTurns.get(threadId) === turn;
       if (turn.cancelled || err instanceof TurnCancelledError) {
-        thread.status = "idle";
-        thread.updatedAt = new Date().toISOString();
-        this.store.upsertThread(thread);
-        const cancelEv = this.store.appendEvent(thread.id, "turn_cancelled", {
+        const updated = isCurrentTurn ? this.store.updateThreadStatus(threadId, "idle") : undefined;
+        this.appendAndBroadcastEventIfExists(threadId, "turn_cancelled", {
           reason: "Stopped by user",
         });
-        this.broadcast({ type: "thread_event", payload: cancelEv });
-        this.broadcast({ type: "thread_updated", payload: thread });
+        if (updated) {
+          this.broadcast({ type: "thread_updated", payload: updated });
+        }
       } else {
-        thread.status = "error";
-        thread.updatedAt = new Date().toISOString();
-        this.store.upsertThread(thread);
-        const errEv = this.store.appendEvent(thread.id, "error", {
+        const updated = isCurrentTurn ? this.store.updateThreadStatus(threadId, "error") : undefined;
+        this.appendAndBroadcastEventIfExists(threadId, "error", {
           message: (err as Error).message,
         });
-        this.broadcast({ type: "thread_event", payload: errEv });
-        this.broadcast({ type: "thread_updated", payload: thread });
+        if (updated) {
+          this.broadcast({ type: "thread_updated", payload: updated });
+        }
       }
     } finally {
       if (turn.graceTimer) {
@@ -1113,12 +1440,12 @@ export class AgentRemoteHub {
         turn.graceTimer = undefined;
       }
       turn.forceFinish = undefined;
-      if (this.activeTurns.get(thread.id) === turn) {
-        this.activeTurns.delete(thread.id);
+      if (this.activeTurns.get(threadId) === turn) {
+        this.activeTurns.delete(threadId);
       }
       this.broadcast({
         type: "tool_activity",
-        payload: { threadId: thread.id, phase: "clear" },
+        payload: { threadId, phase: "clear" },
       });
     }
   }
@@ -1170,38 +1497,22 @@ export class AgentRemoteHub {
           },
         });
       },
-      onApprovalNeeded: async (req) => {
-        if (getCurrentSignal().aborted) {
-          return { approved: false, reason: "Cancelled by user" };
-        }
-        thread.status = "waiting_approval";
-        this.store.upsertThread(thread);
-        this.broadcast({ type: "thread_updated", payload: thread });
-        this.broadcast({ type: "approval_requested", payload: req });
-
-        return await new Promise<ApprovalOutcome>((resolve) => {
-          this.pendingApprovals.set(req.id, {
-            threadId: thread.id,
-            request: req,
-            resolve: (outcome) => {
-              const activeTurn = this.activeTurns.get(thread.id);
-              thread.status = activeTurn && !activeTurn.cancelled ? "running" : "idle";
-              this.store.upsertThread(thread);
-              this.broadcast({ type: "thread_updated", payload: thread });
-              resolve(outcome);
-            },
-          });
-        });
-      },
+      onApprovalNeeded: async (req) =>
+        this.requestThreadApproval(thread.id, req, { signal: getCurrentSignal }),
     });
 
+    const threadId = thread.id;
     // Resolve and register Track 2 Federated Subagent tools dynamically (main-host-first by default)
     const resolveLivePlans = () => {
-      const latestThread = this.store.getThread(thread.id) ?? thread;
+      const latestThread = this.store.getThread(threadId) ?? thread;
       const latestBlueprints = this.store.listBlueprints();
       const catalogsByProfile: Record<string, CatalogSnapshot> = {};
       for (const cat of this.store.listCatalogs()) {
         catalogsByProfile[cat.profileId] = cat;
+      }
+      const profilesById: Record<string, { hostId: string }> = {};
+      for (const p of this.store.listProfiles()) {
+        profilesById[p.id] = { hostId: p.hostId };
       }
       return resolveSubagentPlans({
         parentHostId: host.id,
@@ -1211,6 +1522,7 @@ export class AgentRemoteHub {
         blueprints: latestBlueprints,
         overrides: latestThread.subagentOverrides,
         catalogsByProfile,
+        profilesById,
       });
     };
     const plans = resolveLivePlans();
@@ -1218,9 +1530,18 @@ export class AgentRemoteHub {
     registerFederatedSubagentTools({
       engine,
       getPlans: resolveLivePlans,
-      usage: thread.usage,
+      onOffloadedUsage: (inTok, outTok) => {
+        if (inTok === 0 && outTok === 0) return;
+        const updated = this.store.addThreadUsage(threadId, {
+          offloadedInputTokens: inTok,
+          offloadedOutputTokens: outTok,
+        });
+        if (updated) {
+          this.broadcast({ type: "thread_updated", payload: updated });
+        }
+      },
       executor: async (call) =>
-        this.executeFederatedSubagent(this.store.getThread(thread.id) ?? thread, call),
+        this.executeFederatedSubagent(this.store.getThread(threadId) ?? thread, call),
     });
 
     const initialDelegationGuidance = this.buildDelegationGuidanceForThread(thread, profile);
@@ -1233,9 +1554,11 @@ export class AgentRemoteHub {
         : storedEvents;
     const localHistoryContext = formatLocalHistoryContext(priorEvents);
 
+    // Keep Claude's restored history out of `--append-system-prompt` CLI argv; deliver it
+    // cleanly over JSON-RPC stdin (`pendingHistoryPrefix`) instead so untrusted model output
+    // never enters command-line arguments.
     const supportsSystemPromptAppend =
       profile.agent === "antigravity" ||
-      profile.agent === "claude" ||
       profile.agent === "codex" ||
       profile.agent === "kiro";
     const willAttemptNativeResume = Boolean(thread.remoteSessionId && !thread.ephemeralRemote);
@@ -1280,16 +1603,22 @@ export class AgentRemoteHub {
       nativePlans: plans,
     });
 
-    const spawned = await this.spawnOnHost(host, built.spawn, mcpHandler, () => ({
-      sessionId,
-      signal: getCurrentSignal(),
-      onTerminalOutput: (chunk) => {
-        this.broadcast({
-          type: "terminal_chunk",
-          payload: { threadId: thread.id, chunk },
-        });
-      },
-    }));
+    let spawned: { channel: RemoteSessionChannel; localHttpMcp?: LocalHttpMcpServer };
+    try {
+      spawned = await this.spawnOnHost(host, built.spawn, mcpHandler, () => ({
+        sessionId,
+        signal: getCurrentSignal(),
+        onTerminalOutput: (chunk) => {
+          this.broadcast({
+            type: "terminal_chunk",
+            payload: { threadId, chunk },
+          });
+        },
+      }));
+    } catch (err) {
+      for (const c of localMcpClients) c.close();
+      throw err;
+    }
     const channel = spawned.channel;
 
     if (turn.cancelled) {
@@ -1306,7 +1635,7 @@ export class AgentRemoteHub {
         onTerminalOutput: (chunk) => {
           this.broadcast({
             type: "terminal_chunk",
-            payload: { threadId: thread.id, chunk },
+            payload: { threadId, chunk },
           });
         },
       }),
@@ -1345,15 +1674,15 @@ export class AgentRemoteHub {
     if (!thread.ephemeralRemote) {
       const rsid = driver.getRemoteSessionId?.();
       if (rsid && rsid !== thread.remoteSessionId) {
-        thread.remoteSessionId = rsid;
-        this.store.upsertThread(thread);
-        this.broadcast({ type: "thread_updated", payload: thread });
+        const updated = this.store.updateThreadRemoteSession(threadId, rsid);
+        if (updated) this.broadcast({ type: "thread_updated", payload: updated });
       }
       driver.onRemoteSessionId?.((rsidUpdate) => {
-        if (rsidUpdate && rsidUpdate !== thread.remoteSessionId) {
-          thread.remoteSessionId = rsidUpdate;
-          this.store.upsertThread(thread);
-          this.broadcast({ type: "thread_updated", payload: thread });
+        if (!rsidUpdate) return;
+        const current = this.store.getThread(threadId);
+        if (current && !current.ephemeralRemote && rsidUpdate !== current.remoteSessionId) {
+          const updated = this.store.updateThreadRemoteSession(threadId, rsidUpdate);
+          if (updated) this.broadcast({ type: "thread_updated", payload: updated });
         }
       });
     }
@@ -1377,7 +1706,7 @@ export class AgentRemoteHub {
       !driver.resumedRemote && Boolean(initialDelegationGuidance) && supportsSystemPromptAppend;
 
     const rt: ActiveRuntime = {
-      threadId: thread.id,
+      threadId,
       profileId: profile.id,
       hostId: host.id,
       channel,
@@ -1398,25 +1727,25 @@ export class AgentRemoteHub {
     driver.onEvent((ev) => {
       if (ev.type === "usage_delta") {
         rt.turnReceivedExactUsage = true;
-        thread.usage.mainInputTokens += ev.inputTokens ?? 0;
-        thread.usage.mainOutputTokens += ev.outputTokens ?? 0;
-        thread.usage.mainCachedInputTokens += ev.cachedInputTokens ?? 0;
-        thread.usage.mainReasoningTokens += ev.reasoningTokens ?? 0;
-        if (ev.costUsd !== undefined) {
-          thread.usage.totalCostUsd = Number(
-            ((thread.usage.totalCostUsd ?? 0) + ev.costUsd).toFixed(6),
-          );
+        const updated = this.store.addThreadUsage(threadId, {
+          mainInputTokens: ev.inputTokens ?? 0,
+          mainOutputTokens: ev.outputTokens ?? 0,
+          mainCachedInputTokens: ev.cachedInputTokens ?? 0,
+          mainReasoningTokens: ev.reasoningTokens ?? 0,
+          costUsd: ev.costUsd,
+          exact: true,
+        });
+        if (updated) {
+          this.broadcast({ type: "thread_updated", payload: updated });
         }
-        thread.usage.exact = true;
-        this.store.upsertThread(thread);
-        this.broadcast({ type: "thread_updated", payload: thread });
         return;
       }
       if (ev.type === "tool_update") {
+        this.flushStreamBuffer(threadId);
         this.broadcast({
           type: "tool_activity",
           payload: {
-            threadId: thread.id,
+            threadId,
             phase: ev.status === "completed" || ev.status === "done" ? "end" : "start",
             toolName: ev.toolName ?? "tool",
             summary: ev.summary ?? ev.toolName ?? "tool",
@@ -1426,9 +1755,18 @@ export class AgentRemoteHub {
       }
       if (ev.type === "text_delta" && ev.text) {
         rt.turnEstimatedOutputTokens += Math.ceil(ev.text.length / 4);
+        this.bufferStreamEvent(threadId, "text_delta", ev.text);
+        return;
       }
-      const stored = this.store.appendEvent(thread.id, ev.type, ev as unknown as Record<string, unknown>);
-      this.broadcast({ type: "thread_event", payload: stored });
+      if (ev.type === "thought_delta" && ev.text) {
+        this.bufferStreamEvent(threadId, "thought_delta", ev.text);
+        return;
+      }
+      this.appendAndBroadcastEventIfExists(
+        threadId,
+        ev.type,
+        ev as unknown as Record<string, unknown>,
+      );
     });
 
     const initialCatalog = driver.getInitialCatalog?.();
@@ -1477,7 +1815,7 @@ export class AgentRemoteHub {
       call.effort ?? profile.defaultEffort,
     );
 
-    const spawnEv = this.store.appendEvent(parentThread.id, "subagent_started", {
+    this.appendAndBroadcastEventIfExists(parentThread.id, "subagent_started", {
       childId,
       subagentName: call.subagentName,
       hostId: host.id,
@@ -1487,7 +1825,6 @@ export class AgentRemoteHub {
       pureInferenceOnly: call.pureInferenceOnly,
       task: call.task.slice(0, 300),
     });
-    this.broadcast({ type: "thread_event", payload: spawnEv });
 
     const emitStage = (stage: "spawning" | "initializing" | "running") => {
       this.broadcast({
@@ -1503,14 +1840,11 @@ export class AgentRemoteHub {
     emitStage("spawning");
 
     const parentMode = (parentThread.mode as PermissionMode) || "default";
+    // Never escalate subagent permissions above the parent thread's mode:
+    // read-only subagents clamp down to `plan`, while writable subagents inherit `parentMode`
+    // and route any required approvals through the parent thread's approval gate.
     const childPolicyMode: PermissionMode =
-      call.readOnly || parentMode === "plan"
-        ? "plan"
-        : parentMode === "full-access"
-          ? "full-access"
-          : parentMode === "workspace-full"
-            ? "workspace-full"
-            : "accept-edits";
+      call.readOnly || parentMode === "plan" ? "plan" : parentMode;
 
     const childSandbox = new WorkspaceSandbox({
       workspaceRoot: parentThread.worktreePath,
@@ -1523,6 +1857,11 @@ export class AgentRemoteHub {
         mode: childPolicyMode,
         rules: this.buildConfiguredPolicyRules(),
       }),
+      onApprovalNeeded: async (req) =>
+        this.requestThreadApproval(parentThread.id, req, {
+          subagentName: call.subagentName,
+          signal: () => turn?.abortController.signal,
+        }),
       onToolEvent: (ev) => {
         this.broadcast({
           type: "subagent_tool",
@@ -1738,7 +2077,7 @@ export class AgentRemoteHub {
 
       const inTok = gotExact ? exactIn : Math.ceil(call.task.length / 4);
       const outTok = gotExact ? exactOut : Math.ceil(collected.length / 4);
-      const doneEv = this.store.appendEvent(parentThread.id, "subagent_completed", {
+      this.appendAndBroadcastEventIfExists(parentThread.id, "subagent_completed", {
         childId,
         subagentName: call.subagentName,
         hostId: host.id,
@@ -1750,7 +2089,6 @@ export class AgentRemoteHub {
         preview: collected.slice(0, 400),
         text: collected.slice(0, 12_000),
       });
-      this.broadcast({ type: "thread_event", payload: doneEv });
       return {
         ok: true,
         output: collected || "(completed with empty response)",
@@ -1760,7 +2098,7 @@ export class AgentRemoteHub {
     } catch (err) {
       const wasCancelled = Boolean(turn?.cancelled) || err instanceof TurnCancelledError;
       const errMsg = wasCancelled ? "Cancelled by user" : (err as Error).message;
-      const doneEv = this.store.appendEvent(parentThread.id, "subagent_completed", {
+      this.appendAndBroadcastEventIfExists(parentThread.id, "subagent_completed", {
         childId,
         subagentName: call.subagentName,
         hostId: host.id,
@@ -1774,7 +2112,6 @@ export class AgentRemoteHub {
         preview: collected.slice(0, 400),
         text: collected.slice(0, 12_000),
       });
-      this.broadcast({ type: "thread_event", payload: doneEv });
       return {
         ok: false,
         output: wasCancelled
@@ -1797,7 +2134,7 @@ export class AgentRemoteHub {
     profileId: string,
     requestedModel?: string,
     requestedEffort?: ThinkingEffort,
-  ): { model?: string; effort?: ThinkingEffort } {
+  ): { model?: string; effort?: ThinkingEffort; warning?: string } {
     const catalog = this.store
       .listCatalogs()
       .find((c) => c.hostId === hostId && c.profileId === profileId);
@@ -1818,6 +2155,7 @@ export class AgentRemoteHub {
     return {
       model: requestedModel ? targetEntry.id : requestedModel,
       effort: resolved.resolved,
+      warning: resolved.downgraded ? resolved.warning : undefined,
     };
   }
 
@@ -1837,19 +2175,24 @@ export class AgentRemoteHub {
         mcpUrl = started.url;
         mcpToken = started.token;
       }
-      return {
-        channel: new LocalProcessChannel({
-          sessionId: spec.sessionId,
-          agent: spec.agent,
-          command: spec.command,
-          args: spec.args,
-          env: spec.env,
-          ephemeralRemote: spec.ephemeralRemote,
-          mcpEndpointUrl: mcpUrl,
-          mcpBearerToken: mcpToken,
-        }),
-        localHttpMcp,
-      };
+      try {
+        return {
+          channel: new LocalProcessChannel({
+            sessionId: spec.sessionId,
+            agent: spec.agent,
+            command: spec.command,
+            args: spec.args,
+            env: spec.env,
+            ephemeralRemote: spec.ephemeralRemote,
+            mcpEndpointUrl: mcpUrl,
+            mcpBearerToken: mcpToken,
+          }),
+          localHttpMcp,
+        };
+      } catch (err) {
+        await localHttpMcp?.close().catch(() => {});
+        throw err;
+      }
     }
 
     if (host.transport === "tailscale-ssh" || host.transport === "openssh") {
@@ -1865,18 +2208,29 @@ export class AgentRemoteHub {
         localMcpPort = started.port;
         mcpToken = started.token;
       }
-      const sshChannel = new SshSessionChannel({
-        sshTarget: host.sshTarget,
-        transport: host.transport,
-        spawnSpec: spec,
-        localMcpPort,
-        mcpBearerToken: mcpToken,
-      });
-      await sshChannel.waitForReady();
-      return {
-        channel: sshChannel,
-        localHttpMcp,
-      };
+      let sshChannel: SshSessionChannel | undefined;
+      try {
+        sshChannel = new SshSessionChannel({
+          sshTarget: host.sshTarget,
+          transport: host.transport,
+          spawnSpec: spec,
+          localMcpPort,
+          mcpBearerToken: mcpToken,
+        });
+        await sshChannel.waitForReady();
+        return {
+          channel: sshChannel,
+          localHttpMcp,
+        };
+      } catch (err) {
+        try {
+          sshChannel?.kill();
+        } catch {
+          // ignore
+        }
+        await localHttpMcp?.close().catch(() => {});
+        throw err;
+      }
     }
 
     await this.connectHost(host.id);
@@ -1894,17 +2248,78 @@ export class AgentRemoteHub {
   }
 
   private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
+    // Defense against DNS rebinding & cross-origin browser CSRF:
+    // 1. Validate Host header strictly;
+    // 2. Validate Origin header when present (never emit Access-Control-Allow-Origin: *);
+    // 3. Require per-startup auth token (Bearer header or HttpOnly SameSite=Strict cookie) for all /api/* routes.
+    if (!this.isAllowedHostHeader(req.headers.host)) {
+      return sendJson(res, 403, { error: "Forbidden host" });
+    }
+    if (!this.isAllowedOriginHeader(req.headers.origin)) {
+      return sendJson(res, 403, { error: "Forbidden origin" });
+    }
     if (req.method === "OPTIONS") {
-      res.writeHead(204);
+      res.writeHead(403);
       res.end();
       return;
     }
 
-    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const url = new URL(req.url ?? "/", `http://127.0.0.1:${this.boundPort || 3775}`);
     const pathname = url.pathname;
+
+    // One-click bootstrap URL (`/?token=...`): set HttpOnly SameSite=Strict cookie and redirect to `/`
+    // so the secret token does not remain in browser URL history.
+    if (req.method === "GET" && pathname === "/" && url.searchParams.has("token")) {
+      const qToken = url.searchParams.get("token")?.trim();
+      if (!this.constantTimeTokenEquals(qToken)) {
+        return sendJson(res, 401, { error: "Invalid hub auth token" });
+      }
+      res.writeHead(302, {
+        Location: "/",
+        "Set-Cookie": `ar_session=${encodeURIComponent(this.authToken)}; HttpOnly; SameSite=Strict; Path=/`,
+        "Cache-Control": "no-store",
+      });
+      res.end();
+      return;
+    }
+
+    // Explicit JSON session exchange for browsers opened without `/?token=...`
+    if (pathname === "/api/auth/session" && req.method === "POST") {
+      const ct = (req.headers["content-type"] ?? "").toLowerCase();
+      if (!ct.includes("application/json")) {
+        return sendJson(res, 415, { error: "Content-Type must be application/json" });
+      }
+      try {
+        const body = (await readJsonBody(req)) as { token?: string };
+        if (!this.constantTimeTokenEquals(body.token?.trim())) {
+          return sendJson(res, 401, { error: "Invalid hub auth token" });
+        }
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Set-Cookie": `ar_session=${encodeURIComponent(this.authToken)}; HttpOnly; SameSite=Strict; Path=/`,
+          "Cache-Control": "no-store",
+        });
+        res.end(JSON.stringify({ ok: true }));
+      } catch (err) {
+        return sendJson(res, 400, { error: (err as Error).message });
+      }
+      return;
+    }
+
+    if (pathname.startsWith("/api/")) {
+      if (!this.isRequestAuthorized(req, url)) {
+        return sendJson(res, 401, { error: "Unauthorized: valid hub token required" });
+      }
+      // Reject non-JSON mutating requests (defeats text/plain & form-encoded CSRF)
+      if (req.method === "POST" || req.method === "PUT" || req.method === "PATCH") {
+        const contentLen = Number(req.headers["content-length"] ?? 0);
+        const ct = (req.headers["content-type"] ?? "").toLowerCase();
+        const hasBody = contentLen > 0 || Boolean(req.headers["transfer-encoding"]);
+        if (hasBody && !ct.includes("application/json")) {
+          return sendJson(res, 415, { error: "Content-Type must be application/json" });
+        }
+      }
+    }
 
     try {
       if (pathname === "/api/state" && req.method === "GET") {
@@ -1982,7 +2397,8 @@ export class AgentRemoteHub {
           sshTarget: body.sshTarget?.trim() || undefined,
           maxSessions: Number(body.maxSessions) > 0 ? Number(body.maxSessions) : 8,
         };
-        // Evict stale transport client / cached probe / error when host config changes
+        // Evict stale runtimes & transport client / cached probe / error when host config changes
+        this.teardownRuntimesForHost(id);
         this.clients.get(id)?.close();
         this.clients.delete(id);
         this.probeCache.delete(id);
@@ -2101,10 +2517,24 @@ export class AgentRemoteHub {
         if (req.method === "GET" && (!action || action === "events")) {
           const thread = this.store.getThread(threadId);
           if (!thread) return sendJson(res, 404, { error: "Thread not found" });
-          return sendJson(res, 200, { thread, events: this.store.listEvents(threadId) });
+          this.flushStreamBuffer(threadId);
+          const limitParam = Number(url.searchParams.get("limit") ?? 500);
+          const beforeIdRaw = url.searchParams.get("beforeId");
+          const beforeId = beforeIdRaw !== null && Number.isFinite(Number(beforeIdRaw))
+            ? Number(beforeIdRaw)
+            : undefined;
+          return sendJson(res, 200, {
+            thread,
+            events: this.store.listEvents(
+              threadId,
+              Number.isFinite(limitParam) && limitParam > 0 ? limitParam : 500,
+              beforeId,
+            ),
+          });
         }
         if (req.method === "DELETE" && !action) {
-          this.cancelThread(threadId);
+          this.discardStreamBuffer(threadId);
+          this.cancelThread(threadId, true);
           this.teardownRuntime(threadId);
           this.store.deleteThread(threadId);
           const state = this.getFullState();
@@ -2186,11 +2616,21 @@ function parseGenericModelLines(raw: string) {
 
 function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
-    let raw = "";
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const MAX_BODY_BYTES = 10 * 1024 * 1024;
     req.on("data", (chunk: Buffer) => {
-      raw += chunk.toString("utf8");
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > MAX_BODY_BYTES) {
+        req.destroy();
+        reject(new Error("Request body exceeds 10MB limit"));
+        return;
+      }
+      chunks.push(buf);
     });
     req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
       if (!raw.trim()) return resolve({});
       try {
         resolve(JSON.parse(raw));

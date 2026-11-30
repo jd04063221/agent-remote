@@ -18,7 +18,9 @@ import { AgentRemoteHub } from "./hub.js";
 
 const GO_NODE_BIN = path.resolve(
   import.meta.dirname,
-  "../../remote-node/bin/agent-remote-node",
+  process.platform === "win32"
+    ? "../../remote-node/bin/agent-remote-node.exe"
+    : "../../remote-node/bin/agent-remote-node",
 );
 
 function hasBinary(name: string): boolean {
@@ -63,7 +65,10 @@ describe("Live E2E: Hub + Worktree + Go remote-node + real agy acp over WSS", ()
       await new Promise((r) => setTimeout(r, 350));
     }
 
-    hub = new AgentRemoteHub({ dbPath: ":memory:" });
+    hub = new AgentRemoteHub({
+      dbPath: ":memory:",
+      configPath: path.join(tmpRepo, "no-config.toml"),
+    });
     const started = await hub.listen(0, "127.0.0.1");
     hubUrl = started.url;
   });
@@ -79,10 +84,15 @@ describe("Live E2E: Hub + Worktree + Go remote-node + real agy acp over WSS", ()
       return;
     }
 
+    const authHeaders = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${hub.authToken}`,
+    };
+
     // 1. Register host & profile
     await fetch(`${hubUrl}/api/hosts`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders,
       body: JSON.stringify({
         id: "live-node",
         name: "Live Go Tailnet Node",
@@ -96,7 +106,7 @@ describe("Live E2E: Hub + Worktree + Go remote-node + real agy acp over WSS", ()
 
     await fetch(`${hubUrl}/api/profiles`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders,
       body: JSON.stringify({
         id: "live-agy",
         name: "Live AGY",
@@ -110,6 +120,7 @@ describe("Live E2E: Hub + Worktree + Go remote-node + real agy acp over WSS", ()
     // 2. Refresh live agy model catalog through Go remote-node
     const modRes = await fetch(`${hubUrl}/api/profiles/live-agy/refresh-models`, {
       method: "POST",
+      headers: { Authorization: `Bearer ${hub.authToken}` },
     });
     expect(modRes.status).toBe(200);
     const modBody = (await modRes.json()) as {
@@ -122,13 +133,14 @@ describe("Live E2E: Hub + Worktree + Go remote-node + real agy acp over WSS", ()
     // 3. Refresh remote quota through Go remote-node
     const qRes = await fetch(`${hubUrl}/api/profiles/live-agy/refresh-quota`, {
       method: "POST",
+      headers: { Authorization: `Bearer ${hub.authToken}` },
     });
     expect(qRes.status).toBe(200);
 
     // 4. Create isolated Git Worktree thread
     const thrRes = await fetch(`${hubUrl}/api/threads`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders,
       body: JSON.stringify({
         title: "E2E Worktree Test",
         workspaceRoot: tmpRepo,

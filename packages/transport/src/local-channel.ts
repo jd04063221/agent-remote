@@ -49,16 +49,11 @@ export class LocalProcessChannel extends EventEmitter implements RemoteSessionCh
       applyLocalEphemeralIsolation(options.agent, this.workdir, launchArgs, launchEnv);
     }
 
-    const needsWinShell =
-      process.platform === "win32" && !options.command.toLowerCase().endsWith(".exe");
-    const spawnCmd =
-      needsWinShell && options.command.includes(" ")
-        ? `"${options.command}"`
-        : options.command;
-    this.proc = spawn(spawnCmd, launchArgs, {
+    const direct = resolveLocalDirectSpawn(options.command, launchArgs, launchEnv);
+    this.proc = spawn(direct.bin, direct.args, {
       cwd: this.workdir,
-      env: launchEnv,
-      shell: needsWinShell,
+      env: direct.env,
+      shell: false,
       windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -124,10 +119,120 @@ export class LocalProcessChannel extends EventEmitter implements RemoteSessionCh
       }
     }
     this.proc.unref();
+    this.cleanupWorkdir();
+    if (this.ownsWorkdir) {
+      // Retry cleanup briefly after process teardown in case Windows held a handle on workdir
+      setTimeout(() => this.cleanupWorkdir(), 300).unref?.();
+    }
   }
 
   setMcpHandler(_handler: (req: McpRpcReqPayload) => Promise<McpRpcResPayload>): void {
     // Local process uses loopback HTTP MCP directly if configured
+  }
+}
+
+/**
+ * Resolves a local CLI command so it ALWAYS spawns with `shell: false`, preventing Windows
+ * `cmd.exe` metacharacter/argument injection (e.g. `--model "sonnet & calc"`).
+ * - `.js`/`.cjs`/`.mjs` scripts execute via `process.execPath` (`node`) directly on all platforms.
+ * - On Windows, npm/pnpm `.cmd` shims are parsed to invoke `node.exe <script.js>` directly without `cmd.exe`.
+ * - For non-Node `.cmd`/`.bat` scripts on Windows, arguments are passed via environment JSON to PowerShell
+ *   instead of concatenating an untrusted command line.
+ */
+export function resolveLocalDirectSpawn(
+  command: string,
+  args: string[],
+  env: Record<string, string | undefined>,
+  platform: NodeJS.Platform = process.platform,
+): { bin: string; args: string[]; env: Record<string, string | undefined> } {
+  const lower = command.toLowerCase();
+  if (lower.endsWith(".cjs") || lower.endsWith(".js") || lower.endsWith(".mjs")) {
+    return { bin: process.execPath, args: [command, ...args], env };
+  }
+
+  if (platform !== "win32") {
+    return { bin: command, args, env };
+  }
+
+  const resolved = findWindowsExecutable(command, env);
+  const target = resolved ?? command;
+  const targetLower = target.toLowerCase();
+
+  if (targetLower.endsWith(".exe") || targetLower.endsWith(".com")) {
+    return { bin: target, args, env };
+  }
+  if (targetLower.endsWith(".cjs") || targetLower.endsWith(".js") || targetLower.endsWith(".mjs")) {
+    return { bin: process.execPath, args: [target, ...args], env };
+  }
+  if (targetLower.endsWith(".ps1")) {
+    return {
+      bin: "powershell.exe",
+      args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", target, ...args],
+      env,
+    };
+  }
+  if (targetLower.endsWith(".cmd") || targetLower.endsWith(".bat")) {
+    const jsEntry = extractNodeScriptFromWinCmdShim(target);
+    if (jsEntry) {
+      return { bin: process.execPath, args: [jsEntry, ...args], env };
+    }
+    // Safe fallback for non-Node .cmd/.bat without cmd.exe shell interpolation:
+    // pass binary path and argv strictly through environment variables (never concatenated into a shell string).
+    const psScript =
+      "$argv = ConvertFrom-Json $env:AR_WIN_SPAWN_ARGS; & $env:AR_WIN_SPAWN_BIN @argv; exit $LASTEXITCODE";
+    const encoded = Buffer.from(psScript, "utf16le").toString("base64");
+    return {
+      bin: "powershell.exe",
+      args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+      env: {
+        ...env,
+        AR_WIN_SPAWN_BIN: target,
+        AR_WIN_SPAWN_ARGS: JSON.stringify(args),
+      },
+    };
+  }
+
+  return { bin: target, args, env };
+}
+
+function findWindowsExecutable(
+  command: string,
+  env: Record<string, string | undefined>,
+): string | undefined {
+  const exts = [".exe", ".com", ".cmd", ".bat", ".ps1", ".cjs", ".js", ".mjs"];
+  const hasDirSep = command.includes("\\") || command.includes("/");
+  const checkBase = (base: string): string | undefined => {
+    if (fs.existsSync(base) && fs.statSync(base).isFile()) return base;
+    for (const ext of exts) {
+      const candidate = base + ext;
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+    }
+    return undefined;
+  };
+  if (hasDirSep) {
+    return checkBase(command);
+  }
+  const pathVal = env.PATH ?? env.Path ?? "";
+  for (const dir of pathVal.split(";")) {
+    const trimmed = dir.trim().replace(/^"|"$/g, "");
+    if (!trimmed) continue;
+    const hit = checkBase(path.join(trimmed, command));
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+function extractNodeScriptFromWinCmdShim(cmdPath: string): string | undefined {
+  try {
+    const content = fs.readFileSync(cmdPath, "utf8");
+    const dir = path.dirname(cmdPath);
+    // Match standard npm/pnpm/yarn shims like `"%dp0%\node_modules\...\cli.js"` or `"%~dp0\..."`
+    const m = /"%~?dp0%?[\\/]([^"\r\n]+?\.(?:c|m)?js)"/i.exec(content);
+    if (!m?.[1]) return undefined;
+    const scriptPath = path.resolve(dir, m[1].replaceAll("\\", path.sep));
+    return fs.existsSync(scriptPath) ? scriptPath : undefined;
+  } catch {
+    return undefined;
   }
 }
 

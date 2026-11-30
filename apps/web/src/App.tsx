@@ -39,13 +39,27 @@ const DEFAULT_BIN_BY_AGENT: Record<string, string> = {
   "factory-droid": "droid",
 };
 
+class ApiError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
+    credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
     ...init,
   });
-  const data = (await res.json()) as T & { error?: string };
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  let data = {} as T & { error?: string };
+  try {
+    data = (await res.json()) as T & { error?: string };
+  } catch {
+    // non-JSON error body
+  }
+  if (!res.ok) throw new ApiError(data.error || `HTTP ${res.status}`, res.status);
   return data;
 }
 
@@ -83,6 +97,10 @@ export function App() {
       : baseTitle;
   }, [locale, appVersion]);
   const [wsConnected, setWsConnected] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [hubTokenInput, setHubTokenInput] = useState("");
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authNonce, setAuthNonce] = useState(0);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [eventsByThread, setEventsByThread] = useState<Record<string, ThreadEvent[]>>({});
   const [terminalByThread, setTerminalByThread] = useState<Record<string, string>>({});
@@ -198,11 +216,31 @@ export function App() {
   const refreshState = useCallback(async () => {
     try {
       const snap = await api<HubStateSnapshot>("/api/state");
+      setAuthRequired(false);
       applyStateSnapshot(snap);
-    } catch {
-      // ignore transient hub restart errors; WS reconnect will sync
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthRequired(true);
+      }
     }
   }, [applyStateSnapshot]);
+
+  const handleUnlockHub = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    try {
+      await api<{ ok: boolean }>("/api/auth/session", {
+        method: "POST",
+        body: JSON.stringify({ token: hubTokenInput.trim() }),
+      });
+      setHubTokenInput("");
+      setAuthRequired(false);
+      setAuthNonce((n) => n + 1);
+      await refreshState();
+    } catch (err) {
+      setAuthError((err as Error).message);
+    }
+  };
 
   // Connect WebSocket to Local Hub (with automatic reconnect + initial HTTP snapshot)
   useEffect(() => {
@@ -360,7 +398,7 @@ export function App() {
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       ws?.close();
     };
-  }, [applyStateSnapshot, refreshState]);
+  }, [applyStateSnapshot, refreshState, authNonce]);
 
   // Load events & diff when active or compare thread changes
   useEffect(() => {
@@ -865,6 +903,37 @@ export function App() {
       ? Math.round((offloadedTotal / (mainTotal + offloadedTotal)) * 100)
       : 0;
 
+  if (authRequired) {
+    return (
+      <div className="modal-backdrop" style={{ background: "#0c0f14" }}>
+        <form className="modal" onSubmit={(e) => void handleUnlockHub(e)}>
+          <h3>{locale.startsWith("zh") ? "解锁本地 agent-remote Hub" : "Unlock Local agent-remote Hub"}</h3>
+          <p className="muted-sm">
+            {locale.startsWith("zh")
+              ? "为防止本机接口被跨站页面或未授权进程调用，请输入启动 `ar ui` 时终端打印的 Hub API Token（或直接打开终端输出的带 `?token=` 链接）。"
+              : "To protect the local Hub from cross-origin CSRF and unauthorized local callers, paste the Hub API Token printed by `ar ui` (or open the `/?token=...` link)."}
+          </p>
+          <label>
+            Hub API Token
+            <input
+              type="password"
+              autoFocus
+              value={hubTokenInput}
+              onChange={(e) => setHubTokenInput(e.target.value)}
+              placeholder="Paste token from ar ui output..."
+            />
+          </label>
+          {authError && <div className="msg error">{authError}</div>}
+          <div className="modal-actions">
+            <button type="submit" className="btn primary" disabled={!hubTokenInput.trim()}>
+              {locale.startsWith("zh") ? "解锁工作台" : "Unlock Workbench"}
+            </button>
+          </div>
+        </form>
+      </div>
+    );
+  }
+
   return (
     <div className="workbench">
       {/* LEFT SIDEBAR: Threads + Multi-Host Fleet + Subagent Presets */}
@@ -1193,6 +1262,37 @@ export function App() {
                 {t("welcome.step3")}
               </button>
             </div>
+            {state.pendingApprovals.length > 0 && (
+              <div style={{ marginTop: 20, width: "100%", maxWidth: 680 }}>
+                {state.pendingApprovals.map((req) => (
+                  <div key={req.id} className="approval-card">
+                    <div className="approval-head">
+                      <strong>{t("approval.title", { tool: req.toolName })}</strong>
+                      <div className="row-actions">
+                        {req.subagentName && (
+                          <span className="badge">subagent:{req.subagentName}</span>
+                        )}
+                        <span className="badge">{req.target}</span>
+                      </div>
+                    </div>
+                    <div className="muted-sm">{req.summary}</div>
+                    {req.command && <pre className="code-block">$ {req.command}</pre>}
+                    {req.diff && <pre className="diff-block">{req.diff}</pre>}
+                    <div className="approval-actions">
+                      <button className="btn primary sm" onClick={() => void handleApproval(req.id, true, "once")}>
+                        {t("approval.allowOnce")}
+                      </button>
+                      <button className="btn sm" onClick={() => void handleApproval(req.id, true, "session")}>
+                        {t("approval.allowSession")}
+                      </button>
+                      <button className="btn danger sm" onClick={() => void handleApproval(req.id, false)}>
+                        {t("approval.deny")}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         ) : (
           <>
@@ -1398,6 +1498,13 @@ export function App() {
                     </div>
                   );
                 }
+                if (b.kind === "system_notice") {
+                  return (
+                    <div key={b.id} className="turn-cancelled">
+                      ℹ {String(b.payload.message ?? "")}
+                    </div>
+                  );
+                }
                 if (b.kind === "error") {
                   return (
                     <div key={b.id} className="msg error">
@@ -1427,29 +1534,55 @@ export function App() {
                 </div>
               )}
 
-              {/* Pending local permission approvals */}
-              {state.pendingApprovals.map((req) => (
-                <div key={req.id} className="approval-card">
-                  <div className="approval-head">
-                    <strong>{t("approval.title", { tool: req.toolName })}</strong>
-                    <span className="badge">{req.target}</span>
+              {/* Pending local permission approvals (tagged with Thread + Subagent ownership) */}
+              {state.pendingApprovals.map((req) => {
+                const ownerThread = req.threadId
+                  ? state.threads.find((th) => th.id === req.threadId)
+                  : undefined;
+                const isOtherThread = Boolean(
+                  req.threadId && activeThread && req.threadId !== activeThread.id,
+                );
+                return (
+                  <div key={req.id} className="approval-card">
+                    <div className="approval-head">
+                      <strong>{t("approval.title", { tool: req.toolName })}</strong>
+                      <div className="row-actions">
+                        {ownerThread && (
+                          <span
+                            className="badge"
+                            style={isOtherThread ? { cursor: "pointer" } : undefined}
+                            onClick={
+                              isOtherThread && req.threadId
+                                ? () => setActiveThreadId(req.threadId!)
+                                : undefined
+                            }
+                          >
+                            {ownerThread.title}
+                          </span>
+                        )}
+                        {req.subagentName && (
+                          <span className="badge">subagent:{req.subagentName}</span>
+                        )}
+                        <span className="badge">{req.target}</span>
+                      </div>
+                    </div>
+                    <div className="muted-sm">{req.summary}</div>
+                    {req.command && <pre className="code-block">$ {req.command}</pre>}
+                    {req.diff && <pre className="diff-block">{req.diff}</pre>}
+                    <div className="approval-actions">
+                      <button className="btn primary sm" onClick={() => void handleApproval(req.id, true, "once")}>
+                        {t("approval.allowOnce")}
+                      </button>
+                      <button className="btn sm" onClick={() => void handleApproval(req.id, true, "session")}>
+                        {t("approval.allowSession")}
+                      </button>
+                      <button className="btn danger sm" onClick={() => void handleApproval(req.id, false)}>
+                        {t("approval.deny")}
+                      </button>
+                    </div>
                   </div>
-                  <div className="muted-sm">{req.summary}</div>
-                  {req.command && <pre className="code-block">$ {req.command}</pre>}
-                  {req.diff && <pre className="diff-block">{req.diff}</pre>}
-                  <div className="approval-actions">
-                    <button className="btn primary sm" onClick={() => void handleApproval(req.id, true, "once")}>
-                      {t("approval.allowOnce")}
-                    </button>
-                    <button className="btn sm" onClick={() => void handleApproval(req.id, true, "session")}>
-                      {t("approval.allowSession")}
-                    </button>
-                    <button className="btn danger sm" onClick={() => void handleApproval(req.id, false)}>
-                      {t("approval.deny")}
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
               <div ref={chatEndRef} />
             </div>
 
@@ -2368,6 +2501,25 @@ export function App() {
               />
               <span>{t("modal.thread.incognito")}</span>
             </label>
+            {(() => {
+              const selProf = state.profiles.find((p) => p.id === threadDraft.profileId);
+              if (
+                threadDraft.ephemeralRemote &&
+                selProf &&
+                (selProf.agent === "gemini" ||
+                  selProf.agent === "kiro" ||
+                  selProf.agent === "factory-droid")
+              ) {
+                return (
+                  <div className="muted-sm">
+                    {locale.startsWith("zh")
+                      ? `提示：${selProf.agent} CLI 不支持无痕会话参数，远端仅隔离临时工作目录，无法完全阻止该 CLI 写入自身会话历史。完整无痕隔离支持 Antigravity、OpenCode、Claude 与 Codex。`
+                      : `Note: ${selProf.agent} CLI does not expose a native incognito flag; remote sessions use an isolated temp dir, while full history isolation is supported for Antigravity, OpenCode, Claude, and Codex.`}
+                  </div>
+                );
+              }
+              return null;
+            })()}
             <div className="modal-actions">
               <button className="btn" onClick={() => setModal(null)}>{t("common.cancel")}</button>
               <button

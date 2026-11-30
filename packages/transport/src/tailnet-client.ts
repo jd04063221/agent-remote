@@ -60,6 +60,10 @@ export interface TailnetClientOptions {
   /** PKCS#8 or unencrypted OpenSSH Ed25519 private key PEM for `pubkey` auth mode. */
   privateKeyPem?: string;
   autoReconnect?: boolean;
+  /** Optional base delay in ms for reconnect backoff (default 1000ms). */
+  reconnectBaseDelayMs?: number;
+  /** Optional WebSocket heartbeat ping interval in ms (default 25000ms; 0 disables). */
+  heartbeatIntervalMs?: number;
 }
 
 export interface NodeHelloAck {
@@ -196,14 +200,19 @@ export class TailnetDirectClient extends EventEmitter {
   private readonly headers: Record<string, string>;
   private readonly privateKeyPem?: string;
   private readonly autoReconnect: boolean;
+  private readonly reconnectBaseDelayMs: number;
+  private readonly heartbeatIntervalMs: number;
 
   private ws?: WebSocket;
   private connected = false;
+  private hasConnectedOnce = false;
   private closedByUser = false;
   private helloAck?: NodeHelloAck;
   private lastRttMs?: number;
   private connectPromise?: Promise<NodeHelloAck>;
   private reconnectTimer?: NodeJS.Timeout;
+  private reconnectAttempt = 0;
+  private heartbeatTimer?: NodeJS.Timeout;
 
   private readonly pending = new Map<
     string,
@@ -217,6 +226,8 @@ export class TailnetDirectClient extends EventEmitter {
     this.hostId = options.hostId;
     this.endpoint = normalizeTailnetEndpoint(options.endpoint);
     this.autoReconnect = options.autoReconnect ?? true;
+    this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? 1000;
+    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 25_000;
     this.headers = { ...(options.headers ?? {}) };
     this.privateKeyPem = options.privateKeyPem?.trim() || undefined;
     if (!this.privateKeyPem && options.bearerToken) {
@@ -269,6 +280,7 @@ export class TailnetDirectClient extends EventEmitter {
             this.privateKeyPem,
             "GET",
             parsedUrl.pathname || "/v1/ws",
+            parsedUrl.host,
           );
         }
         ws = new WebSocket(this.endpoint, {
@@ -328,12 +340,18 @@ export class TailnetDirectClient extends EventEmitter {
         } catch {
           return;
         }
+        if (!frame || typeof frame !== "object" || typeof frame.type !== "string") {
+          return;
+        }
 
         if (frame.type === "hello_ack" && !settled) {
           settled = true;
           clearTimer();
           this.connected = true;
-          this.helloAck = frame.payload as NodeHelloAck;
+          this.hasConnectedOnce = true;
+          this.reconnectAttempt = 0;
+          this.helloAck = (frame.payload ?? {}) as NodeHelloAck;
+          this.startHeartbeat();
           this.emit("connected", this.helloAck);
           // Re-attach surviving remote sessions after reconnect
           void this.resumeAllSessions();
@@ -346,6 +364,7 @@ export class TailnetDirectClient extends EventEmitter {
 
       ws.on("close", (code, reasonBuf) => {
         clearTimer();
+        this.stopHeartbeat();
         const wasConnected = this.connected;
         this.connected = false;
         this.rejectPending(new Error("Tailnet WSS connection closed"));
@@ -361,14 +380,8 @@ export class TailnetDirectClient extends EventEmitter {
             ),
           );
         }
-        if (wasConnected && this.autoReconnect && !this.closedByUser) {
-          this.reconnectTimer = setTimeout(() => {
-            this.reconnectTimer = undefined;
-            if (!this.closedByUser && !this.connected) {
-              void this.connect().catch(() => {});
-            }
-          }, 2000);
-          this.reconnectTimer.unref();
+        if (this.hasConnectedOnce && this.autoReconnect && !this.closedByUser) {
+          this.scheduleReconnect();
         }
       });
     });
@@ -383,9 +396,52 @@ export class TailnetDirectClient extends EventEmitter {
     }
   }
 
+  private scheduleReconnect(): void {
+    if (this.reconnectTimer || this.closedByUser || this.connected) return;
+    const base = Math.max(50, this.reconnectBaseDelayMs);
+    const delayMs = Math.min(15_000, base * Math.pow(2, Math.min(this.reconnectAttempt, 4)));
+    this.reconnectAttempt++;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      if (this.closedByUser || this.connected) return;
+      void this.connect().catch(() => {
+        if (!this.closedByUser && !this.connected && this.autoReconnect) {
+          this.scheduleReconnect();
+        }
+      });
+    }, delayMs);
+    this.reconnectTimer.unref();
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    if (this.heartbeatIntervalMs <= 0) return;
+    this.heartbeatTimer = setInterval(() => {
+      if (!this.connected || this.closedByUser) return;
+      void this.ping(8_000).catch(() => {
+        if (this.connected && this.ws) {
+          try {
+            this.ws.terminate();
+          } catch {
+            // ignore
+          }
+        }
+      });
+    }, this.heartbeatIntervalMs);
+    this.heartbeatTimer.unref?.();
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
+  }
+
   close(): void {
     this.closedByUser = true;
     this.connected = false;
+    this.stopHeartbeat();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
@@ -418,9 +474,9 @@ export class TailnetDirectClient extends EventEmitter {
     }
   }
 
-  async ping(): Promise<number> {
+  async ping(timeoutMs = 15_000): Promise<number> {
     const start = Date.now();
-    await this.requestControl({ ch: 0, type: "ping" });
+    await this.requestControl({ ch: 0, type: "ping" }, timeoutMs);
     this.lastRttMs = Date.now() - start;
     return this.lastRttMs;
   }
@@ -584,22 +640,38 @@ export class TailnetDirectClient extends EventEmitter {
     if (frame.ch > 0) {
       const ch = this.channelsById.get(frame.ch);
       if (!ch) return;
-      if (typeof frame.seq === "number" && frame.seq > ch.lastAckSeq) {
+
+      // Deduplicate replayed sequenced frames so reconnect replay never duplicates or reorders output
+      if (typeof frame.seq === "number" && frame.seq > 0) {
+        if (frame.seq <= ch.lastAckSeq) {
+          return;
+        }
         ch.lastAckSeq = frame.seq;
       }
 
+      const payloadObj =
+        frame.payload && typeof frame.payload === "object"
+          ? (frame.payload as Record<string, unknown>)
+          : undefined;
+
       switch (frame.type) {
         case "session_stdout":
-          ch.emit("stdout", (frame.payload as { data: string }).data);
+          if (typeof payloadObj?.data === "string") {
+            ch.emit("stdout", payloadObj.data);
+          }
           break;
         case "session_stderr":
-          ch.emit("stderr", (frame.payload as { data: string }).data);
+          if (typeof payloadObj?.data === "string") {
+            ch.emit("stderr", payloadObj.data);
+          }
           break;
         case "mcp_rpc_req":
-          void ch.handleMcpReq(frame.payload as McpRpcReqPayload);
+          if (payloadObj && typeof payloadObj.rpcId === "string") {
+            void ch.handleMcpReq(payloadObj as unknown as McpRpcReqPayload);
+          }
           break;
         case "session_exit":
-          ch.emit("exit", frame.payload);
+          ch.emit("exit", payloadObj ?? { sessionId: ch.sessionId, exitCode: -1 });
           this.channelsBySession.delete(ch.sessionId);
           this.channelsById.delete(ch.channel);
           break;

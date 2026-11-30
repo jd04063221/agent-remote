@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 
@@ -28,14 +29,18 @@ import (
 const NodeVersion = "0.1.5a"
 
 type Config struct {
-	Auth        *auth.Authenticator
-	MaxSessions int
-	WorkBaseDir string
+	Auth               *auth.Authenticator
+	MaxSessions        int
+	WorkBaseDir        string
+	AllowedOrigins     map[string]struct{}
+	DetachedSessionTTL time.Duration
 }
 
 type activeConn struct {
-	ws *websocket.Conn
-	mu sync.Mutex
+	ws        *websocket.Conn
+	userLogin string
+	mu        sync.Mutex
+	sem       chan struct{}
 }
 
 func (c *activeConn) Send(f protocol.Frame) error {
@@ -46,6 +51,7 @@ func (c *activeConn) Send(f protocol.Frame) error {
 
 type managedSession struct {
 	id         string
+	owner      string
 	channel    int
 	workdir    string
 	emptyDir   string
@@ -55,18 +61,29 @@ type managedSession struct {
 	mcpBridge  *mcpbridge.Bridge
 	cancelFunc context.CancelFunc
 
-	mu     sync.RWMutex
-	conn   *activeConn
-	exited bool
+	emitMu      sync.Mutex
+	cleanupOnce sync.Once
+
+	mu         sync.RWMutex
+	conn       *activeConn
+	detachedAt time.Time
+	exited     bool
 }
 
 func (s *managedSession) setConn(c *activeConn) {
 	s.mu.Lock()
 	s.conn = c
+	if c != nil {
+		s.detachedAt = time.Time{}
+	} else if s.detachedAt.IsZero() {
+		s.detachedAt = time.Now()
+	}
 	s.mu.Unlock()
 }
 
 func (s *managedSession) emit(f protocol.Frame) {
+	s.emitMu.Lock()
+	defer s.emitMu.Unlock()
 	recorded := s.ring.Append(f)
 	s.mu.RLock()
 	c := s.conn
@@ -77,42 +94,106 @@ func (s *managedSession) emit(f protocol.Frame) {
 }
 
 func (s *managedSession) cleanup() {
-	if s.cmd != nil {
-		killProcTree(s.cmd)
-	}
-	if s.cancelFunc != nil {
-		s.cancelFunc()
-	}
-	if s.mcpBridge != nil {
-		_ = s.mcpBridge.Close()
-	}
-	if s.workdir != "" {
-		_ = os.RemoveAll(s.workdir)
-	}
+	s.cleanupOnce.Do(func() {
+		if s.cmd != nil {
+			killProcTree(s.cmd)
+		}
+		if s.cancelFunc != nil {
+			s.cancelFunc()
+		}
+		if s.mcpBridge != nil {
+			_ = s.mcpBridge.Close()
+		}
+		if s.workdir != "" {
+			_ = os.RemoveAll(s.workdir)
+		}
+	})
 }
 
 type Server struct {
 	cfg      Config
 	upgrader websocket.Upgrader
 
-	mu       sync.Mutex
-	nextCh   int
-	sessions map[string]*managedSession
-	byCh     map[int]*managedSession
+	mu         sync.Mutex
+	nextCh     int
+	sessions   map[string]*managedSession
+	byCh       map[int]*managedSession
+	stopReaper chan struct{}
+	reaperOnce sync.Once
 }
 
 func New(cfg Config) *Server {
 	if cfg.MaxSessions <= 0 {
 		cfg.MaxSessions = 16
 	}
-	return &Server{
+	if cfg.DetachedSessionTTL <= 0 {
+		cfg.DetachedSessionTTL = 10 * time.Minute
+	}
+	allowedOrigins := make(map[string]struct{}, len(cfg.AllowedOrigins))
+	for k := range cfg.AllowedOrigins {
+		if trimmed := strings.ToLower(strings.TrimSpace(k)); trimmed != "" {
+			allowedOrigins[trimmed] = struct{}{}
+		}
+	}
+	s := &Server{
 		cfg: cfg,
 		upgrader: websocket.Upgrader{
-			CheckOrigin: func(r *http.Request) bool { return true },
+			// Reject cross-origin browser WebSocket connections by default: native
+			// TailnetDirectClient / CLI clients do not send an Origin header.
+			CheckOrigin: func(r *http.Request) bool {
+				origin := strings.TrimSpace(r.Header.Get("Origin"))
+				if origin == "" {
+					return true
+				}
+				_, ok := allowedOrigins[strings.ToLower(origin)]
+				return ok
+			},
 		},
-		nextCh:   1,
-		sessions: make(map[string]*managedSession),
-		byCh:     make(map[int]*managedSession),
+		nextCh:     1,
+		sessions:   make(map[string]*managedSession),
+		byCh:       make(map[int]*managedSession),
+		stopReaper: make(chan struct{}),
+	}
+	go s.reapDetachedSessionsLoop()
+	return s
+}
+
+func (s *Server) reapDetachedSessionsLoop() {
+	interval := 30 * time.Second
+	if quarter := s.cfg.DetachedSessionTTL / 4; quarter > 0 && quarter < interval {
+		interval = quarter
+	}
+	if interval < 20*time.Millisecond {
+		interval = 20 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.stopReaper:
+			return
+		case now := <-ticker.C:
+			s.reapExpiredDetached(now)
+		}
+	}
+}
+
+func (s *Server) reapExpiredDetached(now time.Time) {
+	s.mu.Lock()
+	var expired []*managedSession
+	for _, sess := range s.sessions {
+		sess.mu.RLock()
+		detached := sess.conn == nil && !sess.detachedAt.IsZero() && now.Sub(sess.detachedAt) >= s.cfg.DetachedSessionTTL
+		sess.mu.RUnlock()
+		if detached {
+			expired = append(expired, sess)
+			delete(s.sessions, sess.id)
+			delete(s.byCh, sess.channel)
+		}
+	}
+	s.mu.Unlock()
+	for _, sess := range expired {
+		sess.cleanup()
 	}
 }
 
@@ -127,6 +208,9 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) CloseAll() {
+	s.reaperOnce.Do(func() {
+		close(s.stopReaper)
+	})
 	s.mu.Lock()
 	all := make([]*managedSession, 0, len(s.sessions))
 	for _, sess := range s.sessions {
@@ -152,9 +236,14 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	conn := &activeConn{ws: ws}
+	conn := &activeConn{
+		ws:        ws,
+		userLogin: ident.UserLogin,
+		sem:       make(chan struct{}, 16),
+	}
 	defer func() {
-		// Detach connection without killing running remote sessions (enables roaming & reconnect!).
+		// Detach connection without killing running remote sessions (enables roaming & reconnect;
+		// detached sessions are automatically reaped after DetachedSessionTTL if never resumed).
 		s.detachConn(conn)
 		_ = ws.Close()
 	}()
@@ -182,14 +271,29 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) detachConn(conn *activeConn) {
+	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, sess := range s.sessions {
 		sess.mu.Lock()
 		if sess.conn == conn {
 			sess.conn = nil
+			sess.detachedAt = now
 		}
 		sess.mu.Unlock()
+	}
+}
+
+func (s *Server) runAsync(conn *activeConn, fn func()) {
+	select {
+	case conn.sem <- struct{}{}:
+		go func() {
+			defer func() { <-conn.sem }()
+			fn()
+		}()
+	default:
+		// If saturated, run synchronously to apply backpressure instead of unbounded goroutines
+		fn()
 	}
 }
 
@@ -199,15 +303,17 @@ func (s *Server) dispatch(ctx context.Context, conn *activeConn, frame protocol.
 		_ = conn.Send(protocol.Frame{Ch: 0, ID: frame.ID, Type: protocol.TypePong})
 
 	case protocol.TypeProbeReq:
-		s.mu.Lock()
-		activeCount := len(s.sessions)
-		s.mu.Unlock()
-		res := probe.RunHostProbe(ctx, activeCount, s.cfg.MaxSessions)
-		_ = conn.Send(protocol.Frame{
-			Ch:      0,
-			ID:      frame.ID,
-			Type:    protocol.TypeProbeRes,
-			Payload: protocol.MustMarshalPayload(res),
+		s.runAsync(conn, func() {
+			s.mu.Lock()
+			activeCount := len(s.sessions)
+			s.mu.Unlock()
+			res := probe.RunHostProbe(ctx, activeCount, s.cfg.MaxSessions)
+			_ = conn.Send(protocol.Frame{
+				Ch:      0,
+				ID:      frame.ID,
+				Type:    protocol.TypeProbeRes,
+				Payload: protocol.MustMarshalPayload(res),
+			})
 		})
 
 	case protocol.TypeCatalogReq:
@@ -216,12 +322,14 @@ func (s *Server) dispatch(ctx context.Context, conn *activeConn, frame protocol.
 			sendErr(conn, 0, frame.ID, "invalid_payload", err.Error())
 			return
 		}
-		res := probe.DiscoverCatalog(ctx, req)
-		_ = conn.Send(protocol.Frame{
-			Ch:      0,
-			ID:      frame.ID,
-			Type:    protocol.TypeCatalogRes,
-			Payload: protocol.MustMarshalPayload(res),
+		s.runAsync(conn, func() {
+			res := probe.DiscoverCatalog(ctx, req)
+			_ = conn.Send(protocol.Frame{
+				Ch:      0,
+				ID:      frame.ID,
+				Type:    protocol.TypeCatalogRes,
+				Payload: protocol.MustMarshalPayload(res),
+			})
 		})
 
 	case protocol.TypeQuotaReq:
@@ -230,12 +338,14 @@ func (s *Server) dispatch(ctx context.Context, conn *activeConn, frame protocol.
 			sendErr(conn, 0, frame.ID, "invalid_payload", err.Error())
 			return
 		}
-		res := quota.Fetch(ctx, req)
-		_ = conn.Send(protocol.Frame{
-			Ch:      0,
-			ID:      frame.ID,
-			Type:    protocol.TypeQuotaRes,
-			Payload: protocol.MustMarshalPayload(res),
+		s.runAsync(conn, func() {
+			res := quota.Fetch(ctx, req)
+			_ = conn.Send(protocol.Frame{
+				Ch:      0,
+				ID:      frame.ID,
+				Type:    protocol.TypeQuotaRes,
+				Payload: protocol.MustMarshalPayload(res),
+			})
 		})
 
 	case protocol.TypeSpawnSession:
@@ -244,7 +354,9 @@ func (s *Server) dispatch(ctx context.Context, conn *activeConn, frame protocol.
 			sendErr(conn, 0, frame.ID, "invalid_payload", err.Error())
 			return
 		}
-		s.handleSpawn(conn, frame.ID, req)
+		s.runAsync(conn, func() {
+			s.handleSpawn(conn, frame.ID, req)
+		})
 
 	case protocol.TypeSessionResume:
 		var req protocol.SessionResumePayload
@@ -252,7 +364,9 @@ func (s *Server) dispatch(ctx context.Context, conn *activeConn, frame protocol.
 			sendErr(conn, 0, frame.ID, "invalid_payload", err.Error())
 			return
 		}
-		s.handleResume(conn, frame.ID, req)
+		s.runAsync(conn, func() {
+			s.handleResume(conn, frame.ID, req)
+		})
 
 	case protocol.TypeSessionStdin:
 		var chunk protocol.StreamChunkPayload
@@ -260,9 +374,9 @@ func (s *Server) dispatch(ctx context.Context, conn *activeConn, frame protocol.
 			sendErr(conn, frame.Ch, frame.ID, "invalid_payload", err.Error())
 			return
 		}
-		sess := s.getByChannel(frame.Ch)
+		sess := s.getByChannelForOwner(frame.Ch, conn.userLogin)
 		if sess == nil {
-			sendErr(conn, frame.Ch, frame.ID, "session_not_found", "unknown channel")
+			sendErr(conn, frame.Ch, frame.ID, "session_not_found", "unknown or unauthorized channel")
 			return
 		}
 		if _, err := io.WriteString(sess.stdin, chunk.Data); err != nil {
@@ -274,16 +388,18 @@ func (s *Server) dispatch(ctx context.Context, conn *activeConn, frame protocol.
 		if err := json.Unmarshal(frame.Payload, &res); err != nil {
 			return
 		}
-		if sess := s.getByChannel(frame.Ch); sess != nil && sess.mcpBridge != nil {
+		if sess := s.getByChannelForOwner(frame.Ch, conn.userLogin); sess != nil && sess.mcpBridge != nil {
 			sess.mcpBridge.Resolve(res)
 		}
 
 	case protocol.TypeSessionKill:
-		sess := s.getByChannel(frame.Ch)
-		if sess != nil {
-			s.removeSession(sess)
-			sess.cleanup()
+		sess := s.getByChannelForOwner(frame.Ch, conn.userLogin)
+		if sess == nil {
+			sendErr(conn, frame.Ch, frame.ID, "session_not_found", "unknown or unauthorized channel")
+			return
 		}
+		s.removeSession(sess)
+		sess.cleanup()
 
 	default:
 		sendErr(conn, frame.Ch, frame.ID, "unknown_frame_type", fmt.Sprintf("unsupported type %q", frame.Type))
@@ -337,6 +453,7 @@ func (s *Server) handleSpawn(conn *activeConn, reqID string, req protocol.SpawnS
 	sessCtx, cancel := context.WithCancel(context.Background())
 	sess := &managedSession{
 		id:         req.SessionID,
+		owner:      conn.userLogin,
 		channel:    ch,
 		workdir:    workdir,
 		emptyDir:   emptyDir,
@@ -347,17 +464,30 @@ func (s *Server) handleSpawn(conn *activeConn, reqID string, req protocol.SpawnS
 
 	if req.EnableMcpBridge {
 		bridge, err := mcpbridge.New(req.SessionID, func(rpcReq protocol.McpRpcReqPayload) error {
-			sess.mu.RLock()
-			c := sess.conn
-			sess.mu.RUnlock()
-			if c == nil {
-				return errors.New("local hub disconnected")
+			// Survive brief WSS reconnects by waiting up to 12s for the hub to reattach.
+			deadline := time.Now().Add(12 * time.Second)
+			for {
+				sess.mu.RLock()
+				c := sess.conn
+				sess.mu.RUnlock()
+				if c != nil {
+					if err := c.Send(protocol.Frame{
+						Ch:      ch,
+						Type:    protocol.TypeMcpRpcReq,
+						Payload: protocol.MustMarshalPayload(rpcReq),
+					}); err == nil {
+						return nil
+					}
+				}
+				if time.Now().After(deadline) {
+					return errors.New("local hub disconnected")
+				}
+				select {
+				case <-sessCtx.Done():
+					return errors.New("remote session closed")
+				case <-time.After(50 * time.Millisecond):
+				}
 			}
-			return c.Send(protocol.Frame{
-				Ch:      ch,
-				Type:    protocol.TypeMcpRpcReq,
-				Payload: protocol.MustMarshalPayload(rpcReq),
-			})
 		})
 		if err != nil {
 			sess.cleanup()
@@ -516,6 +646,15 @@ func (s *Server) handleResume(conn *activeConn, reqID string, req protocol.Sessi
 		sendErr(conn, 0, reqID, "session_not_found", "session not active on this node")
 		return
 	}
+	if sess.owner != "" && conn.userLogin != "" && sess.owner != conn.userLogin {
+		sendErr(conn, 0, reqID, "forbidden", "session belongs to another identity")
+		return
+	}
+
+	// Hold emitMu while reattaching + replaying so live stdout frames cannot interleave,
+	// reorder, or duplicate ahead of missed ring buffer frames.
+	sess.emitMu.Lock()
+	defer sess.emitMu.Unlock()
 
 	sess.setConn(conn)
 	ready := protocol.SessionReadyPayload{
@@ -534,15 +673,32 @@ func (s *Server) handleResume(conn *activeConn, reqID string, req protocol.Sessi
 		Payload: protocol.MustMarshalPayload(ready),
 	})
 
-	for _, f := range sess.ring.ReplayAfter(req.LastAckSeq) {
+	missed, gapDetected, dropped := sess.ring.ReplayAfterWithGap(req.LastAckSeq)
+	if gapDetected {
+		_ = conn.Send(protocol.Frame{
+			Ch:   sess.channel,
+			Type: protocol.TypeSessionStderr,
+			Payload: protocol.MustMarshalPayload(protocol.StreamChunkPayload{
+				Data: fmt.Sprintf("[agent-remote] warning: replay ring overflowed while disconnected (%d frame(s) dropped)\n", dropped),
+			}),
+		})
+	}
+	for _, f := range missed {
 		_ = conn.Send(f)
 	}
 }
 
-func (s *Server) getByChannel(ch int) *managedSession {
+func (s *Server) getByChannelForOwner(ch int, owner string) *managedSession {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.byCh[ch]
+	sess := s.byCh[ch]
+	s.mu.Unlock()
+	if sess == nil {
+		return nil
+	}
+	if sess.owner != "" && owner != "" && sess.owner != owner {
+		return nil
+	}
+	return sess
 }
 
 func (s *Server) removeSession(sess *managedSession) {
@@ -696,6 +852,16 @@ func prepareExecCommand(goos, resolvedCmd string, args []string) (string, []stri
 		return resolvedCmd, args
 	}
 	lower := strings.ToLower(resolvedCmd)
+	if strings.HasSuffix(lower, ".cjs") || strings.HasSuffix(lower, ".js") || strings.HasSuffix(lower, ".mjs") {
+		nodeBin := "node.exe"
+		if p, err := exec.LookPath("node"); err == nil {
+			nodeBin = p
+		}
+		wrapped := make([]string, 0, len(args)+1)
+		wrapped = append(wrapped, resolvedCmd)
+		wrapped = append(wrapped, args...)
+		return nodeBin, wrapped
+	}
 	if strings.HasSuffix(lower, ".ps1") {
 		ps := "powershell.exe"
 		if p, err := exec.LookPath("pwsh"); err == nil {

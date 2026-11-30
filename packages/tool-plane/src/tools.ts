@@ -2,6 +2,7 @@ import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 let cachedWinShell: string | undefined;
 
@@ -68,6 +69,52 @@ import {
   PolicyEngine,
 } from "./policy.js";
 import { WorkspaceSandbox } from "./sandbox.js";
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => canonicalJson(v)).join(",")}]`;
+  }
+  const keys = Object.keys(value as Record<string, unknown>).sort();
+  return `{${keys
+    .map((k) => `${JSON.stringify(k)}:${canonicalJson((value as Record<string, unknown>)[k])}`)
+    .join(",")}}`;
+}
+
+function formatArgsPreview(args: Record<string, unknown>, maxLen = 400): string {
+  try {
+    const text = JSON.stringify(args);
+    if (!text || text === "{}") return "{}";
+    return text.length > maxLen ? `${text.slice(0, maxLen - 3)}...` : text;
+  } catch {
+    return "{...}";
+  }
+}
+
+interface FileFingerprint {
+  exists: boolean;
+  mtimeMs: number;
+  sha256: string;
+}
+
+function captureFileFingerprint(absPath: string): FileFingerprint {
+  if (!fs.existsSync(absPath)) {
+    return { exists: false, mtimeMs: 0, sha256: "" };
+  }
+  const stat = fs.statSync(absPath);
+  const buf = fs.readFileSync(absPath);
+  const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+  return { exists: true, mtimeMs: stat.mtimeMs, sha256 };
+}
+
+function fileChangedSince(absPath: string, before: FileFingerprint): boolean {
+  const after = captureFileFingerprint(absPath);
+  if (before.exists !== after.exists) return true;
+  if (!before.exists) return false;
+  return before.sha256 !== after.sha256;
+}
 
 function summarizeToolArgs(toolName: string, args: Record<string, unknown>): string {
   const pick =
@@ -275,12 +322,22 @@ export class LocalToolEngine {
     try {
       const custom = this.customTools.get(toolName);
       if (custom) {
+        const isInternalDelegation =
+          toolName === "dispatch_subagent" || toolName === "call_remote_model";
+        const argsPreview = isInternalDelegation ? "" : formatArgsPreview(args);
+        const sessionScopeKey = isInternalDelegation
+          ? undefined
+          : crypto.createHash("sha256").update(canonicalJson(args)).digest("hex").slice(0, 16);
         const gate = await this.enforcePolicy(
           ctx.sessionId,
           custom.action,
           toolName,
           toolName,
-          `Invoke tool ${toolName}`,
+          isInternalDelegation
+            ? `Invoke tool ${toolName}`
+            : `Invoke tool ${toolName} ${argsPreview}`,
+          isInternalDelegation ? undefined : { command: `${toolName}(${argsPreview})` },
+          sessionScopeKey,
         );
         if (gate) {
           result = gate;
@@ -331,8 +388,9 @@ export class LocalToolEngine {
     target: string,
     summary: string,
     extra?: { diff?: string; command?: string },
+    sessionScopeKey?: string,
   ): Promise<ToolCallResult | null> {
-    const evalRes = this.policy.evaluate(action, target);
+    const evalRes = this.policy.evaluate(action, target, sessionScopeKey);
     if (evalRes.decision === "allow") return null;
     if (evalRes.decision === "deny") {
       return { ok: false, content: `Policy denied (${evalRes.reason}).` };
@@ -417,7 +475,8 @@ export class LocalToolEngine {
     const content = String(args.content ?? "");
     const abs = this.sandbox.resolvePath(rawPath, "write");
     const rel = this.sandbox.toRelative(abs);
-    const before = fs.existsSync(abs) ? fs.readFileSync(abs, "utf8") : "";
+    const fingerprintBefore = captureFileFingerprint(abs);
+    const before = fingerprintBefore.exists ? fs.readFileSync(abs, "utf8") : "";
     const diff = createUnifiedDiff(rel, before, content);
 
     const gate = await this.enforcePolicy(
@@ -429,6 +488,13 @@ export class LocalToolEngine {
       { diff },
     );
     if (gate) return gate;
+
+    if (fileChangedSince(abs, fingerprintBefore)) {
+      return {
+        ok: false,
+        content: `Conflict: ${rel} was modified on disk while awaiting approval. Re-read the file and retry.`,
+      };
+    }
 
     fs.mkdirSync(path.dirname(abs), { recursive: true });
     fs.writeFileSync(abs, content, "utf8");
@@ -450,12 +516,34 @@ export class LocalToolEngine {
       return { ok: false, content: `File not found: ${rel}` };
     }
 
+    const fingerprintBefore = captureFileFingerprint(abs);
     const before = fs.readFileSync(abs, "utf8");
-    if (!target || !before.includes(target)) {
+    let effectiveTarget = target;
+    let effectiveReplacement = replacement;
+
+    if (!effectiveTarget) {
+      return { ok: false, content: `Target snippet must not be empty for ${rel}.` };
+    }
+
+    // Handle CRLF files when callers copy LF-normalized lines from read_file output.
+    if (
+      !before.includes(effectiveTarget) &&
+      before.includes("\r\n") &&
+      effectiveTarget.includes("\n") &&
+      !effectiveTarget.includes("\r\n")
+    ) {
+      const crlfTarget = effectiveTarget.replace(/\n/g, "\r\n");
+      if (before.includes(crlfTarget)) {
+        effectiveTarget = crlfTarget;
+        effectiveReplacement = effectiveReplacement.replace(/\r?\n/g, "\r\n");
+      }
+    }
+
+    if (!before.includes(effectiveTarget)) {
       return { ok: false, content: `Target snippet not found in ${rel}.` };
     }
 
-    const occurrences = before.split(target).length - 1;
+    const occurrences = before.split(effectiveTarget).length - 1;
     if (!replaceAll && occurrences > 1) {
       return {
         ok: false,
@@ -463,9 +551,10 @@ export class LocalToolEngine {
       };
     }
 
+    // Use functional replacer so special sequences like `$&`, `$$`, `$'` in replacement are written literally.
     const after = replaceAll
-      ? before.split(target).join(replacement)
-      : before.replace(target, replacement);
+      ? before.split(effectiveTarget).join(effectiveReplacement)
+      : before.replace(effectiveTarget, () => effectiveReplacement);
     const diff = createUnifiedDiff(rel, before, after);
 
     const gate = await this.enforcePolicy(
@@ -477,6 +566,13 @@ export class LocalToolEngine {
       { diff },
     );
     if (gate) return gate;
+
+    if (fileChangedSince(abs, fingerprintBefore)) {
+      return {
+        ok: false,
+        content: `Conflict: ${rel} was modified on disk while awaiting approval. Re-read the file and retry.`,
+      };
+    }
 
     fs.writeFileSync(abs, after, "utf8");
     return { ok: true, content: `Edited ${rel} (${occurrences} replacement(s)).`, diff };
@@ -543,11 +639,22 @@ export class LocalToolEngine {
 
     const regex = globToRegExp(pattern);
     const matches: string[] = [];
-    walkFiles(this.sandbox.root, this.sandbox.root, (rel) => {
-      if (matches.length >= maxResults) return false;
-      if (regex.test(rel)) matches.push(rel);
-      return true;
-    });
+    const deadline = Date.now() + 15_000;
+    await walkFilesAsync(
+      this.sandbox.root,
+      this.sandbox.root,
+      async (rel) => {
+        if (ctx.signal?.aborted || Date.now() > deadline || matches.length >= maxResults) {
+          return false;
+        }
+        if (this.policy.evaluate("read", rel).decision === "deny") {
+          return true;
+        }
+        if (regex.test(rel)) matches.push(rel);
+        return true;
+      },
+      ctx.signal,
+    );
 
     return { ok: true, content: matches.join("\n") || "(no matches)" };
   }
@@ -561,6 +668,10 @@ export class LocalToolEngine {
     const maxMatches = Math.max(1, Math.min(500, Number(args.max_matches ?? 100)));
     const abs = this.sandbox.resolvePath(rawPath, "read");
     const relRoot = this.sandbox.toRelative(abs);
+
+    if (pattern.length > 500) {
+      return { ok: false, content: "Regex pattern too long (max 500 chars)." };
+    }
 
     const gate = await this.enforcePolicy(
       ctx.sessionId,
@@ -579,31 +690,77 @@ export class LocalToolEngine {
     }
 
     const hits: string[] = [];
-    const scanFile = (fileAbs: string) => {
-      if (hits.length >= maxMatches) return;
-      const stat = fs.statSync(fileAbs);
-      if (stat.size > 1024 * 1024) return;
-      const buf = fs.readFileSync(fileAbs);
-      if (buf.subarray(0, 4096).includes(0)) return;
+    const deadline = Date.now() + 15_000;
+    let timedOut = false;
+
+    const scanFile = async (fileAbs: string) => {
+      if (hits.length >= maxMatches || ctx.signal?.aborted) return;
+      if (Date.now() > deadline) {
+        timedOut = true;
+        return;
+      }
       const rel = this.sandbox.toRelative(fileAbs);
+      // Enforce read deny rules so `grep` cannot leak contents of denied files like `.env`.
+      if (this.policy.evaluate("read", rel).decision === "deny") {
+        return;
+      }
+      let stat: fs.Stats;
+      try {
+        stat = await fs.promises.stat(fileAbs);
+      } catch {
+        return;
+      }
+      if (!stat.isFile() || stat.size > 1024 * 1024) return;
+      let buf: Buffer;
+      try {
+        buf = await fs.promises.readFile(fileAbs);
+      } catch {
+        return;
+      }
+      if (buf.subarray(0, 4096).includes(0)) return;
       const lines = buf.toString("utf8").split(/\r?\n/);
       for (let i = 0; i < lines.length && hits.length < maxMatches; i++) {
-        if (re.test(lines[i]!)) {
-          hits.push(`${rel}:${i + 1}: ${lines[i]!.slice(0, 300)}`);
+        if ((i & 255) === 0 && Date.now() > deadline) {
+          timedOut = true;
+          return;
+        }
+        const line = lines[i]!;
+        if (re.test(line)) {
+          hits.push(`${rel}:${i + 1}: ${line.slice(0, 300)}`);
         }
       }
     };
 
-    if (fs.statSync(abs).isFile()) {
-      scanFile(abs);
-    } else {
-      walkFiles(abs, this.sandbox.root, (_rel, fullAbs) => {
-        scanFile(fullAbs);
-        return hits.length < maxMatches;
-      });
+    let rootStat: fs.Stats;
+    try {
+      rootStat = await fs.promises.stat(abs);
+    } catch {
+      return { ok: false, content: `Path not found: ${relRoot}` };
     }
 
-    return { ok: true, content: hits.join("\n") || "(no matches)" };
+    if (rootStat.isFile()) {
+      const readEval = this.policy.evaluate("read", relRoot);
+      if (readEval.decision === "deny") {
+        return { ok: false, content: `Policy denied (${readEval.reason}).` };
+      }
+      await scanFile(abs);
+    } else {
+      await walkFilesAsync(
+        abs,
+        this.sandbox.root,
+        async (_rel, fullAbs) => {
+          await scanFile(fullAbs);
+          return hits.length < maxMatches && !timedOut && !ctx.signal?.aborted;
+        },
+        ctx.signal,
+      );
+    }
+
+    const body = hits.join("\n") || "(no matches)";
+    return {
+      ok: true,
+      content: timedOut ? `${body}\n...[search time budget reached; narrow path or pattern]` : body,
+    };
   }
 
   private async runCommand(
@@ -685,9 +842,12 @@ export class LocalToolEngine {
       const wallTimer = setTimeout(() => killGroup(`Exceeded max execution limit of ${maxWallMs}ms`), maxWallMs);
       wallTimer.unref?.();
 
-      const append = (buf: Buffer) => {
+      const stdoutDecoder = new StringDecoder("utf8");
+      const stderrDecoder = new StringDecoder("utf8");
+
+      const appendText = (text: string) => {
+        if (!text) return;
         resetIdleTimer();
-        const text = buf.toString("utf8");
         ctx.onTerminalOutput?.(text);
         if (Buffer.byteLength(output) + Buffer.byteLength(text) > MAX_OUTPUT_BYTES) {
           truncated = true;
@@ -696,8 +856,8 @@ export class LocalToolEngine {
         output += text;
       };
 
-      child.stdout?.on("data", append);
-      child.stderr?.on("data", append);
+      child.stdout?.on("data", (buf: Buffer) => appendText(stdoutDecoder.write(buf)));
+      child.stderr?.on("data", (buf: Buffer) => appendText(stderrDecoder.write(buf)));
 
       const onAbort = () => killGroup("Cancelled by user");
       ctx.signal?.addEventListener("abort", onAbort, { once: true });
@@ -716,6 +876,8 @@ export class LocalToolEngine {
       child.on("close", (code) => {
         clearAllTimers();
         ctx.signal?.removeEventListener("abort", onAbort);
+        appendText(stdoutDecoder.end());
+        appendText(stderrDecoder.end());
         const suffix = truncated ? "\n...[output truncated at 64KB]" : "";
         if (killedReason) {
           resolve({
@@ -735,20 +897,34 @@ export class LocalToolEngine {
   }
 }
 
-function walkFiles(
+async function walkFilesAsync(
   dir: string,
   root: string,
-  visit: (rel: string, fullAbs: string) => boolean,
-): boolean {
-  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  visit: (rel: string, fullAbs: string) => Promise<boolean>,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (signal?.aborted) return false;
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(dir, { withFileTypes: true });
+  } catch {
+    return true;
+  }
+  let visitedSinceYield = 0;
   for (const e of entries) {
+    if (signal?.aborted) return false;
     if (DEFAULT_IGNORED_DIRS.has(e.name)) continue;
     const full = path.join(dir, e.name);
     if (e.isDirectory()) {
-      if (!walkFiles(full, root, visit)) return false;
+      if (!(await walkFilesAsync(full, root, visit, signal))) return false;
     } else if (e.isFile()) {
       const rel = path.relative(root, full).replaceAll(path.sep, "/");
-      if (!visit(rel, full)) return false;
+      if (!(await visit(rel, full))) return false;
+      visitedSinceYield++;
+      if (visitedSinceYield >= 32) {
+        visitedSinceYield = 0;
+        await new Promise<void>((r) => setImmediate(r));
+      }
     }
   }
   return true;
@@ -769,8 +945,13 @@ function globToRegExp(pattern: string): RegExp {
 function truncateUtf8(text: string, maxBytes: number): { text: string; wasTruncated: boolean } {
   const buf = Buffer.from(text, "utf8");
   if (buf.byteLength <= maxBytes) return { text, wasTruncated: false };
+  // Back off if maxBytes splits a multi-byte UTF-8 sequence (continuation bytes 10xxxxxx)
+  let end = maxBytes;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end--;
+  }
   return {
-    text: buf.subarray(0, maxBytes).toString("utf8"),
+    text: buf.subarray(0, end).toString("utf8"),
     wasTruncated: true,
   };
 }

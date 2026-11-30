@@ -118,12 +118,20 @@ export function buildClaudeSpawnSpec(options: ClaudeLaunchOptions): SpawnSession
     sysPrompt,
   ];
 
-  if (options.model) args.push("--model", options.model);
-  if (options.effort) args.push("--effort", options.effort);
+  const safeFlagVal = (v: string | undefined): string | undefined => {
+    const trimmed = v?.trim();
+    if (!trimmed || trimmed.startsWith("-") || trimmed.includes("\0")) return undefined;
+    return trimmed;
+  };
+  const model = safeFlagVal(options.model);
+  const effort = safeFlagVal(options.effort);
+  const resumeId = safeFlagVal(options.resumeRemoteSessionId);
+  if (model) args.push("--model", model);
+  if (effort) args.push("--effort", effort);
   if (options.ephemeralRemote) {
     args.push("--no-session-persistence");
-  } else if (options.resumeRemoteSessionId) {
-    args.push("--resume", options.resumeRemoteSessionId);
+  } else if (resumeId) {
+    args.push("--resume", resumeId);
   }
 
   return {

@@ -1,5 +1,9 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { buildSshRemoteWrapperCommand, MotdSentinelFilter } from "./ssh-channel.js";
+import { resolveLocalDirectSpawn } from "./local-channel.js";
+import { buildSshRemoteWrapperCommand, MotdSentinelFilter, validateSshTarget } from "./ssh-channel.js";
 
 describe("@agent-remote/transport SSH MOTD sentinel & wrapper", () => {
   it("strips MOTD noise across chunk boundaries and unlocks cleanly at sentinel", () => {
@@ -38,5 +42,47 @@ describe("@agent-remote/transport SSH MOTD sentinel & wrapper", () => {
     expect(cmd).toContain("__AR_READY_123__");
     expect(cmd).toContain("exec 'gemini' '--acp'");
     expect(cmd).toContain("AGENT_REMOTE_MCP_URL='http://127.0.0.1:29999/mcp'");
+    expect(cmd).toContain("umask 077");
+  });
+
+  it("rejects option-like SSH targets and resolves Windows shims without cmd.exe shell injection", () => {
+    expect(() => validateSshTarget("-oProxyCommand=id")).toThrow(/must not start with "-"/);
+    expect(() => validateSshTarget("user@host evil")).toThrow(/whitespace/);
+    expect(validateSshTarget("dev@us-vps.ts.net")).toBe("dev@us-vps.ts.net");
+
+    // Direct .cjs execution uses process.execPath without shell on every OS
+    const cjsSpawn = resolveLocalDirectSpawn(
+      "/tmp/fake-agent.cjs",
+      ["--model", "sonnet & echo pwned"],
+      {},
+      "win32",
+    );
+    expect(cjsSpawn.bin).toBe(process.execPath);
+    expect(cjsSpawn.args).toEqual(["/tmp/fake-agent.cjs", "--model", "sonnet & echo pwned"]);
+
+    // Windows npm .cmd shim resolves directly to node + underlying cli.js
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ar-winshim-"));
+    try {
+      const jsTarget = path.join(tmpDir, "node_modules", "demo", "cli.js");
+      fs.mkdirSync(path.dirname(jsTarget), { recursive: true });
+      fs.writeFileSync(jsTarget, "console.log('ok');", "utf8");
+      const shimPath = path.join(tmpDir, "demo.cmd");
+      fs.writeFileSync(
+        shimPath,
+        `@ECHO off\r\n"%dp0%\\node.exe" "%dp0%\\node_modules\\demo\\cli.js" %*\r\n`,
+        "utf8",
+      );
+      const winSpawn = resolveLocalDirectSpawn(
+        shimPath,
+        ["--model", "sonnet & echo pwned"],
+        {},
+        "win32",
+      );
+      expect(winSpawn.bin).toBe(process.execPath);
+      expect(winSpawn.args[0]).toBe(jsTarget);
+      expect(winSpawn.args.slice(1)).toEqual(["--model", "sonnet & echo pwned"]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

@@ -23,6 +23,7 @@ export class StdioMcpClient {
   private readonly proc: ChildProcessWithoutNullStreams;
   private nextId = 1;
   private buf = "";
+  private spawnError?: Error;
   private readonly pending = new Map<
     number,
     { resolve: (r: Record<string, unknown>) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }
@@ -41,6 +42,17 @@ export class StdioMcpClient {
     });
     this.proc.stdout.setEncoding("utf8");
     this.proc.stdout.on("data", (chunk: string) => this.onData(chunk));
+    this.proc.stdin.on("error", () => {
+      // Prevent EPIPE on stdin write from becoming an uncaught process error
+    });
+    this.proc.on("error", (err) => {
+      this.spawnError = err;
+      for (const [, p] of this.pending) {
+        clearTimeout(p.timer);
+        p.reject(new Error(`Local MCP server "${this.name}" failed to start: ${err.message}`));
+      }
+      this.pending.clear();
+    });
     this.proc.on("exit", () => {
       for (const [, p] of this.pending) {
         clearTimeout(p.timer);
@@ -126,6 +138,11 @@ export class StdioMcpClient {
     params: Record<string, unknown>,
     timeoutMs = 15_000,
   ): Promise<Record<string, unknown>> {
+    if (this.spawnError) {
+      return Promise.reject(
+        new Error(`Local MCP server "${this.name}" failed to start: ${this.spawnError.message}`),
+      );
+    }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -134,7 +151,13 @@ export class StdioMcpClient {
       }, timeoutMs);
       timer.unref?.();
       this.pending.set(id, { resolve, reject, timer });
-      this.proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      try {
+        this.proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err as Error);
+      }
     });
   }
 

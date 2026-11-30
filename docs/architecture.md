@@ -24,9 +24,15 @@
    - 集中定义与管理 Subagent 蓝图；下发不同任务时，可在输入框中**直接按任务覆盖主 Agent 及各个 Subagent 的模型与思考能力**（`off` → `max`），并支持将重 Token 子任务卸载给低成本开源/BYOK 节点（如 `opencode` + `deepseek-4.1-flash`），大幅节省闭源 CLI 额度。
 
 ### 1.2 核心不变量（Invariants）
-- **远端零信任**：无论通过 Tailnet WSS 还是 SSH 回传，任何本地文件读写与命令执行必须 100% 通过本地 Policy Gate 与工作区/Worktree 路径沙箱校验。
-- **Worktree 强隔离**：本地并发运行的多个远端 Agent 若操作同一 Git 仓库，各自锁定在独立 Git Worktree 沙箱目录内，物理杜绝并发覆盖冲突。
-- **远端零污染**：远端会话始终在独立隔离目录（`/tmp/ar-<uid>-<sid>/`）物化临时配置与 Subagent 定义，绝不改写远端用户原有的 `~/.claude` / `~/.codex` / `~/.gemini` / `~/.kiro` / `~/.factory` / `opencode.json` 全局配置。
+- **本地 Hub 与远端节点双重鉴权**：
+  - 本地 Hub 启动时自动生成 256-bit 会话令牌，校验 `Host`、`Origin`、`Content-Type: application/json` 及 `Bearer` / `HttpOnly; SameSite=Strict` Cookie，防御跨站 CSRF、DNS Rebinding 与未授权本地调用；
+  - 远端 Go `agent-remote-node` 默认拒绝浏览器跨源 `Origin`，按身份隔离会话归属，支持 `tailscale-serve`（可叠加 `--token` 二次校验）、`tailscaled-whois`、Host 绑定防重放的 `pubkey`（Ed25519）与 `token` 模式。
+- **本地工具策略与安全边界（明确边界说明）**：
+  - 本地文件与搜索工具（`read_file` / `write_file` / `edit_file` / `delete_file` / `list_dir` / `glob` / `grep`）全部经过 `WorkspaceSandbox`（`realpath` 路径归一化、跨平台大小写不敏感 `.git` 保护）与 `PolicyEngine`（含 `grep` 对 `read` deny 规则的过滤，以及 `edit_file` / `write_file` 审批期 TOCTOU 哈希防覆盖校验）；
+  - 子代理严格继承父线程权限模式并通过父线程审批队列，不可绕过人工审批；
+  - `run_command` 在本机宿主 Shell 中运行而非 OS 容器/虚拟机沙箱，策略引擎提供命令白名单/黑名单与敏感宿主凭据路径纵深防御；需要强命令审批时应使用 `default` 或 `auto` 模式，仅在信任的工作区自动化场景下使用 `workspace-full`。
+- **Worktree 强隔离**：本地并发运行的多个远端 Agent 若操作同一 Git 仓库，可各自锁定在独立 Git Worktree 沙箱目录内，减少并发覆盖冲突。
+- **远端零污染**：远端会话始终在独立隔离目录物化临时配置与 Subagent 定义，绝不改写远端用户原有的全局 CLI 配置。
 
 ---
 
@@ -38,10 +44,9 @@
 flowchart TB
     subgraph Local ["本地机器 (Local Workstation)"]
         subgraph UI ["Layer 1: 多形态前端层"]
-            DesktopUI["t3code 风格控制窗口 (Phase 1 Web / Phase 3 Electron)"]
-            MobileUI["移动端 Web 审阅与审批 (经 Tailscale 访问本地 Hub)"]
+            DesktopUI["t3code 风格控制窗口 (Web / Electron 桌面应用)"]
             IDE["外部 ACP 客户端 (Zed / JetBrains / Paseo)"]
-            CLI["CLI / TUI (ar ui / acp / chat / exec / doctor)"]
+            CLI["CLI (ar ui / acp / chat / exec / doctor)"]
         end
 
         subgraph Hub ["Layer 2: Local Hub Control Plane (本地中枢服务)"]
@@ -66,7 +71,7 @@ flowchart TB
 
     subgraph Fleet ["远端主机集群 (Multi-Host & Multi-Agent-Per-Host)"]
         subgraph HostA ["Host A: us-vps.tailnet.ts.net (Tailnet Direct)"]
-            NodeA["agent-remote-node (Go: tailscale serve / tsnet + WSS 多路复用)"]
+            NodeA["agent-remote-node (Go: tailscale serve / pubkey / token + WSS 多路复用)"]
             A1["Antigravity 会话 #1"]
             A2["OpenCode / DeepSeek 子代理池 #2"]
             A3["Claude / Codex / Gemini / Droid 会话 #3"]
@@ -88,8 +93,7 @@ flowchart TB
         end
     end
 
-    DesktopUI <-->|"WS localhost"| HubAPI
-    MobileUI <-->|"Tailnet HTTPS/WSS"| HubAPI
+    DesktopUI <-->|"WS localhost (Token/Cookie)"| HubAPI
     IDE <-->|"ACP stdio"| HubAPI
     CLI <-->|"In-Process / WS"| HubAPI
 
@@ -123,10 +127,12 @@ flowchart TB
 
 在远端主机部署极轻量的无状态转发节点 **`agent-remote-node`**（Go 单进程，只做进程托管、事件环形缓冲与 WSS 隧道复用，不存业务逻辑）。
 
-1. **零公网暴露 + Tailscale 原生身份认证**
-   - **接入方式 1A（`tailscale serve`，推荐）**：`agent-remote-node` 仅监听 `127.0.0.1:19420`，通过 `tailscale serve --bg https / http://127.0.0.1:19420` 暴露为 `https://<host>.<tailnet>.ts.net`。Tailscale 自动签发 TLS 证书、剥离伪造请求头，并在 WebSocket 握手阶段注入经密码学验证的 `Tailscale-User-Login` 与 `Tailscale-App-Capabilities` 头。
-   - **接入方式 1B（嵌入式 `tsnet` 或 `tailscaled` LocalAPI `WhoIs`）**：节点直接以独立 Tailnet 设备身份接入（如 `agent-us-vps.tailnet.ts.net`），在 WebSocket Upgrade 阶段对 `RemoteAddr` 调用 `WhoIs()` 校验用户身份与 ACL Tag，无需 root 权限配置系统 `tailscale serve`。
-   - **防绕过约束**：采用 `tailscale serve` 时，后端严格绑定 `127.0.0.1` 并开启双因子校验（Tailscale Identity + 节点 ACL 白名单），杜绝同机进程伪造 Header。
+1. **零公网暴露 + 多模式密码学鉴权**
+   - **`tailscale-serve`（Tailnet 推荐）**：`agent-remote-node` 监听 `127.0.0.1:19420`，通过 `tailscale serve --bg http://127.0.0.1:19420` 暴露为 `https://<host>.<tailnet>.ts.net`。Go 节点严格要求回环来源并校验 `Tailscale-User-Login` 与 `--allowed-users`；在多用户远端主机上建议同时配置 `--token` 作为二因子防护，或直接改用 `--auth-mode pubkey`。
+   - **`tailscaled-whois`**：在 Linux/Unix 上直接通过 `tailscaled.sock` LocalAPI `WhoIs()` 校验对端设备身份与允许用户列表。
+   - **`pubkey`（LAN / OpenVPN / 零信任跨网推荐）**：基于 Ed25519 签名的 `AR-Ed25519` 握手鉴权，签名绑定 `METHOD + HOST + PATH + timestamp(±60s) + nonce(300s 防重放)`，支持 `~/.config/agent-remote/authorized_keys` 热加载。
+   - **`token` / `dev-token`**：256-bit Bearer Token（常配合 `node.env` 权限 `0600` 使用）。
+   - **WebSocket Origin 与会话归属**：默认拒绝携带浏览器 `Origin` 头的跨站连接（除非通过 `--allowed-origins` 显式放行），且 `session_stdin` / `session_kill` / `session_resume` / `mcp_rpc_res` 均校验调用方身份归属。
 
 2. **单 WSS 连接多路复用 + MCP-over-WSS 零端口反向工具隧道**
    - 本地 Hub 与每台远端主机仅维持 **1 条长连接 WSS**，帧头携带 `channelId` 实现多路复用：
@@ -136,9 +142,9 @@ flowchart TB
      - **优势**：本地笔记本**无需任何入站端口**、**无需在本地配 `tailscale serve`**、无视 NAT/公司防火墙/DERP 中继，彻底规避 SSH `AllowTcpForwarding` 限制。
    - *可选增强（Peer-to-Peer Direct MCP）*：若本地机器也开启了 Tailnet 监听且处于直连网段，可配置远端 CLI 直接访问本地 Tailnet IP 的加密 MCP Endpoint（本地校验 `WhoIs` + Per-Session Token），减少一次回环转发。
 
-3. **断点续传与笔记本合盖保活（Session Roaming）**
-   - `agent-remote-node` 为每个活跃会话维护有界内存事件环（Event Ring Buffer，默认保留最近 2000 条带递增 `seq` 的事件）。
-   - 当本地笔记本休眠、切换 Wi-Fi/5G 或 Tailscale 切 DERP 引起 WebSocket Close (`1001`) 时，远端 Agent **不会被 SIGKILL 终止**（若正在等待本地工具返回，则挂起等待重连超时窗口，如默认 10 分钟）；本地 Hub 自动指数退避重连，携带 `sessionId + lastAckSeq` 瞬间补齐错过的流式事件并恢复工具审批！
+3. **断线续传与失联会话自动回收**
+   - `agent-remote-node` 为每个活跃会话维护有界内存事件环（Event Ring Buffer，默认保留最近 2000 条递增 `seq` 帧），并在重放与实时输出之间加锁防乱序/重复，缓冲区溢出时显式发出缺口告警；失联会话超过 `--detached-session-ttl`（默认 10 分钟）后自动回收清理。
+   - 本地 Hub `TailnetDirectClient` 维持周期心跳与指数退避持续重连循环，重连后按 `lastAckSeq` 去重补帧，并在短时重连窗口内等待 `mcp_rpc` 回调重挂。
 
 ```mermaid
 sequenceDiagram
@@ -233,7 +239,7 @@ sequenceDiagram
    - 待审批徽章（`⚠ 等待审批`）全局置顶提醒，支持全局快捷键快速切换审批队列。
 2. **Git Worktree 深度集成（原生防冲突）**：
    - 创建 Thread 时一键选择「在当前工作区运行」或「创建独立 Worktree（自动切出分支）」。
-   - 右侧 Diff 面板实时基于本地 `git diff` 呈现改动，支持逐 hunk 检视、单文件回滚、Commit、Push 及一键创建 PR / Merge 回主分支。
+   - 右侧 Diff 面板实时基于本地 `git diff` 呈现变更文件与完整 Diff，支持直接填写提交说明并一键 Commit。
 3. **任务级动态配置栏（Per-Task Composer）**：
    - 发送**每一条任务**前，可直接在输入框底栏修改：目标 Host、目标 Agent、主模型（来自远端实时拉回的目录）、主思考深度（Thinking Effort）、一键开关 `Quota-Saver`，以及点开 **Subagent 配置弹窗**临时勾选/覆写本次任务各个 Subagent 的目标 Agent、模型与思考深度。
 4. **双入口完全同源**：
@@ -436,32 +442,30 @@ HostNode (1) ──────< (N) AgentProfile (1) ──────< (N) Th
 ```toml
 [hub]
 bind = "127.0.0.1:3775"
-expose_over_tailscale = false # 设为 true 时可通过手机/平板 Tailnet 访问本地审批界面
 default_profile = "us-agy"
+ephemeral_remote = false
 
 # ========= 1. 远端主机池（不同主机，支持混合传输模式）=========
 [hosts.us-vps]
 transport = "tailnet-direct"
 endpoint = "wss://us-vps.tailnet-abc.ts.net/v1/ws"
-auth = "tailscale-serve" # 自动校验 Tailscale-User-Login
+auth = "tailscale-serve" # 自动校验 Tailscale-User-Login（多用户主机可叠加 --token）
 max_concurrent_sessions = 8
 
 [hosts.jp-dev]
 transport = "tailnet-direct"
 endpoint = "wss://jp-dev.tailnet-abc.ts.net/v1/ws"
-auth = "tsnet-whois"
+auth = "pubkey" # Ed25519 公私钥防重放签名（或 tailscaled-whois / dev-token）
 max_concurrent_sessions = 6
 
 [hosts.corp-box]
-transport = "tailscale-ssh" # 零安装兜底
+transport = "tailscale-ssh" # 零安装兜底（SSH -R 反向隧道 + stdin bootstrap）
 ssh_target = "dev@corp-box.tailnet-abc.ts.net"
-reverse_mcp_mode = "tailnet-direct-or-ssh-r"
 
 # ========= 2. 同主机多 Agent 实例（us-vps 同机挂 agy + opencode + 其他）=========
 [profiles.us-agy]
 host = "us-vps"
 agent = "antigravity"
-antigravity_mode = "auto" # auto | cli | python-sdk
 remote_bin = "agy"
 default_effort = "high"
 
@@ -518,8 +522,8 @@ architect   = { profile = "us-agy",      effort = "max",                        
    - 每个 `Thread` 在 Local Tool Plane 拥有独立的 `ToolSandboxContext`，其根目录严格绑定到该线程所属的 `worktreePath`（若用户未启用 Worktree，则对主目录加文件级乐观锁 + 并发写警告）。
    - 所有文件操作展开 `realpath` 后强制校验位于 `worktreePath` 内；禁止触碰 `.git/` 敏感钩子及工作区外路径（除非用户显式为该线程授权 `--add-dir`）。
 2. **统一本地工具集 + 本地 MCP 联邦**
-   - 核心工具：`read_file`、`edit_file`（mtime/hash 校验 + 自动生成 Unified Diff）、`write_file`、`delete_file`、`list_dir`、`glob`、`grep`（优先本地 `rg`）、`run_command`（流式输出、超时、进程组 PGID kill）。
-   - 本地配置的第三方 MCP Server（本地数据库、内网 GitLab、Playwright 等）由 Local Hub 统一托管并按 Profile 权限规则按需暴露给指定远端 Agent。
+   - 核心工具：`read_file`、`edit_file`（SHA-256 TOCTOU 防覆盖校验 + CRLF 自动适配 + Unified Diff）、`write_file`（TOCTOU 防覆盖校验）、`delete_file`、`list_dir`、`glob`、`grep`（异步 `fs.promises` 遍历 + 遵守 `read` deny 规则 + 正则长度与耗时预算）、`run_command`（`StringDecoder` UTF-8 防乱码、空闲超时、进程组/进程树 kill）。
+   - 本地配置的第三方 MCP Server（本地数据库、内网 GitLab、Playwright 等）由 Local Hub 统一托管并经由参数签名隔离的权限审批网关暴露给远端 Agent。
 3. **四级权限防线**
    - Tailscale WhoIs/ACL（或 SSH 密钥） → Per-Session 256-bit Bearer Token → Worktree 路径沙箱 + 声明式 Policy Engine（`deny > ask > allow`） → UI/ACP/TUI 交互式人工审批弹窗（含完整 Diff 与命令预览）。
 
@@ -527,15 +531,17 @@ architect   = { profile = "us-agy",      effort = "max",                        
 
 ## 9. 已锁定技术栈与混合语言 Monorepo 目录规划
 
-### 9.1 已锁定技术栈（Go + TypeScript 混合架构）
-- **本地控制平面与 UI：TypeScript Monorepo (`pnpm workspace` + Node 22+)**
-  - **Local Hub Server (`apps/hub-server`)**：Fastify / `ws` + SQLite + 官方 `@agentclientprotocol/sdk`、`@modelcontextprotocol/sdk`、`@anthropic-ai/claude-agent-sdk`。
-  - **Web UI (`apps/web`)**：React 19 + Vite + TailwindCSS + Shiki/Diff Viewer（Phase 1 优先落地浏览器控制窗口，快速打磨多主机/多 Agent 交互）。
-  - **Desktop Shell (`apps/desktop`)**：**Electron**（Phase 3 封装，与 `t3code` 同架构，内嵌拉起本地 Hub Server）。
-  - **CLI / TUI (`apps/cli`)**：`Ink` TUI + `ui` / `acp` / `chat` / `exec` / `doctor` / `node` 子命令（主命令 `agent-remote`，短别名 `ar`）。
-- **远端轻量节点 (`apps/remote-node`)：Go 单二进制（`go 1.24+`）**
-  - 原生集成 `tailscale.com/tsnet` 与 `tailscale serve`（`LocalClient.WhoIs()`）双接入模式。
-  - 编译为单文件零依赖二进制（`linux/amd64`、`linux/arm64`、`darwin/arm64`），支持 `ar node install <host>` 一键部署，负责多路复用 WSS、会话事件环（Ring Buffer）断点续传、MCP-over-WSS 反向工具隧道与临时隔离目录自清理。
+### 9.1 当前实现技术栈（Go + TypeScript 混合架构）
+- **本地控制平面与 UI：TypeScript Monorepo (`pnpm workspace` + Node 26+)**
+  - **Local Hub Server (`apps/hub-server`)**：原生 Node `http` + `ws` + 原生 `node:sqlite`（WAL 模式 + 单一事实来源更新 + 流式事件合并落盘 + 令牌/Cookie/Host/Origin 防护）。
+  - **Web UI (`apps/web`)**：React 19 + Vite + 原生暗色 CSS（三栏工作台、双线程分屏对比、Diff/Terminal/Quota 检视、全局审批卡片、四语言 i18n、Hub Token 解锁页）。
+  - **Desktop Shell (`apps/desktop`)**：**Electron** 桌面客户端（自动托管本地 `hub-server` 生命周期、跨平台系统托盘驻留、启动失败错误弹窗退出）。
+  - **CLI (`apps/cli`)**：Node `readline` 交互式终端与子命令入口（`ui` / `hub` / `acp` / `chat` / `threads` / `exec` / `doctor` / `models` / `quota` / `node deploy-script`，主命令 `agent-remote`，短别名 `ar`）。
+- **本地工具与传输层 (`packages/*`)**：
+  - `tool-plane`：异步 `fs.promises` 文件/搜索工具（`read_file`/`write_file`/`edit_file` 含 TOCTOU 哈希校验与 CRLF 适配/`delete_file`/`list_dir`/`glob`/`grep` 遵守 `read` deny 规则/`run_command` 含 `StringDecoder` UTF-8 防乱码与 PGID/进程树清理）、`WorkspaceSandbox`（大小写不敏感 `.git` 保护）、`PolicyEngine`、本地 stdio MCP 联邦代理。
+  - `transport`：Tailnet Direct WSS（指数退避重连 + 心跳 + `seq` 去重 + Ed25519 签名）、Zero-Install SSH（`--` 防参数注入 + stdin 传输 bootstrap 防 `ps` 泄露 Token）、LocalProcessChannel（全平台 `shell: false` 防 Windows `cmd.exe` 参数注入）。
+- **远端轻量节点 (`apps/remote-node`)：Go 单二进制（`go 1.26+`）**
+  - 支持 `tailscale-serve`、`tailscaled-whois`、`pubkey`（Ed25519）与 `token` 鉴权模式，编译为 6 平台单文件零依赖二进制，支持 WSS 多路复用、异步控制面探测、会话归属隔离、事件环断点续传与失联会话自动回收。
 
 ### 9.2 目录结构
 
@@ -579,21 +585,20 @@ architect   = { profile = "us-agy",      effort = "max",                        
      - `agy models` 输出格式与 `agy acp` `session/new` 返回的 `configOptions`（模型列表 + `effort` 选项）；
      - `agy acp` 通过 `session/new` 的 `mcpServers` 挂载本地 MCP、通过 `permissions.deny` / `pretooluse` 阻断远端内置工具的实际效果（以及是否需要提供 `google-antigravity` Python SDK 增强模式）；
      - 同一台远端主机并发拉起多个 `agy` 会话时的隔离目录与并发稳定性。
-- **Phase 1：Tailnet Direct + AGY/OpenCode 双首发 MVP + Web 控制窗口（1.5~2 周）**
-  1. **Go `apps/remote-node`**：实现 `tailscale serve` / `tsnet` WhoIs 鉴权、单 WSS 多路复用、`ch=0` 节点探测与 `catalog/discover`、MCP-over-WSS 反向工具隧道、Event Ring 断线重连续传。
-  2. **Local Hub + Tool Plane**：实现统一本地工具引擎（FS / Search / `rg` / Shell PGID kill）、Git Worktree 隔离沙箱、Zero-Trust Policy Gate、SQLite 状态库、动态模型目录缓存，以及 SSH / Tailscale SSH 兜底传输。
+- **Phase 1：Tailnet Direct + AGY/OpenCode 双首发 MVP + Web 控制窗口（已完成）**
+  1. **Go `apps/remote-node`**：实现 `tailscale-serve` / `tailscaled-whois` / `pubkey` / `token` 鉴权、Origin 与会话归属隔离、单 WSS 多路复用、`ch=0` 异步探测与 `catalog/discover`、MCP-over-WSS 反向工具隧道、Event Ring 断点续传与失联会话超时回收。
+  2. **Local Hub + Tool Plane**：实现统一本地工具引擎（异步 FS/Search + `read` deny 过滤 + TOCTOU 校验 + Shell PGID/进程树 kill）、Git Worktree 隔离沙箱、Zero-Trust Policy Gate、Hub Token/Cookie/CSRF 防护、SQLite 单一事实来源状态库、动态模型目录缓存，以及 SSH / Tailscale SSH 兜底传输。
   3. **首发双 Driver（`Antigravity` + `OpenCode`）+ Track 2 省额度联邦子代理**：
      - 完整支持从远端 `agy` 与 `opencode` 动态拉取模型清单与 `effort` 档位回传本地；
-     - 支持同一主机并发多开多个会话，并率先打通 **Track 2 省额度联邦子代理（`quota_saver_mode`）**：既能让单台 `agy` 主机为每个 Subagent 独立指定不同模型与 `effort`，也能直接用 `agy` 主脑把检索/单测/日志压缩等重 Token 子任务卸载给 `opencode`（如 `deepseek-4.1-flash`），大幅节省闭源额度！
+     - 支持同一主机并发多开多个会话，并率先打通 **Track 2 省额度联邦子代理（`quota_saver_mode`）**：子代理严格继承父线程权限与审批队列，支持将重 Token 子任务卸载给本地或低价模型池。
   4. **Web 版 `t3code` 控制窗口 + ACP Server**：
-     - 交付浏览器工作台（多主机/同主机多 Thread、Git Worktree 切换、右侧 Diff Review 与终端流、权限审批弹窗、输入框实时选 Model / Effort / Subagents / Quota-Saver）；
+     - 交付浏览器工作台（多主机/同主机多 Thread、Git Worktree 切换、右侧 Diff Review 与终端流、全局权限审批弹窗、输入框实时选 Model / Effort / Subagents / Quota-Saver）；
      - 交付 `agent-remote acp`（`ar acp`）供 Zed / JetBrains 接入。
-- **Phase 2：扩展其余 5 大 Driver + Track 1 原生 Subagent 编译矩阵（2 周）**
-  - 按需依次接入 **Claude Code → Codex CLI → Gemini CLI → Kiro CLI → Factory Droid**（复用全部 Hub / Tool Plane / UI / 模型目录协议，只写各家薄 Driver + Track 1 原生子代理编译器）。
-  - 完善跨主机、跨厂商混合子代理调度与 UI 嵌套调用树视图。
-- **Phase 3：Electron 桌面壳 + CLI/TUI + 生产打磨（1~2 周）**
-  - 封装 **Electron** 桌面客户端（自动托管本地 `hub-server` 生命周期、系统托盘与待审批桌面通知）。
-  - 补齐内置 `Ink` TUI（`ar chat`）、本地第三方 MCP 联邦代理、移动端 Tailnet 远程审批模式与断网压测。
+- **Phase 2：扩展其余 5 大 Driver + Track 1 原生 Subagent 编译矩阵（已完成）**
+  - 接入 **Claude Code → Codex CLI → Gemini CLI → Kiro CLI → Factory Droid**（复用全部 Hub / Tool Plane / UI / 模型目录协议与子代理调度）。
+- **Phase 3：Electron 桌面壳 + 交互式 CLI + 安全生产打磨（已完成）**
+  - 封装 **Electron** 桌面客户端（自动托管本地 `hub-server` 生命周期、跨平台系统托盘/状态栏驻留、启动失败错误提示退出）。
+  - 补齐交互式终端 `ar chat` / `ar threads`、本地第三方 MCP 联邦代理、多平台 CI/Release 流水线与全链路安全回归测试。
 
 ---
 

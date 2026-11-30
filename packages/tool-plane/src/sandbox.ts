@@ -9,7 +9,7 @@ export interface SandboxOptions {
   allowOutsideWorkspace?: boolean;
 }
 
-const PROTECTED_GIT_PREFIXES = [".git/hooks", ".git/config", ".git/HEAD", ".git/refs"];
+const PROTECTED_GIT_PREFIXES = [".git/hooks", ".git/config", ".git/head", ".git/refs"];
 
 export class SandboxViolationError extends Error {
   constructor(message: string) {
@@ -77,10 +77,13 @@ export class WorkspaceSandbox {
 
       if (mode === "write") {
         const rel = path.relative(this.root, realCandidate).replaceAll(path.sep, "/");
+        // Always compare case-insensitively so Windows/macOS case-insensitive filesystems
+        // cannot bypass `.git` protection via `.GIT/hooks/pre-commit` or `.Git/Config`.
+        const relLower = rel.toLowerCase();
         if (
-          rel === ".git" ||
+          relLower === ".git" ||
           PROTECTED_GIT_PREFIXES.some(
-            (prefix) => rel === prefix || rel.startsWith(prefix + "/"),
+            (prefix) => relLower === prefix || relLower.startsWith(prefix + "/"),
           )
         ) {
           throw new SandboxViolationError(

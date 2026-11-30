@@ -134,6 +134,8 @@ export interface ThreadEvent {
 export interface ApprovalRequest {
   id: string;
   sessionId: string;
+  threadId?: string;
+  subagentName?: string;
   action: string;
   toolName: string;
   target: string;

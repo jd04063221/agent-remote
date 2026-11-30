@@ -23,8 +23,12 @@ jobs:
         run: make go-build-all
 
   ts-monorepo:
-    name: TypeScript Monorepo Build & Test
-    runs-on: ubuntu-latest
+    name: TypeScript Monorepo Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -40,8 +44,17 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Build Go remote-node for integration tests
-        run: make go-build
+        shell: bash
+        run: |
+          mkdir -p apps/remote-node/bin
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            (cd apps/remote-node && go build -o bin/agent-remote-node.exe ./cmd/agent-remote-node)
+          else
+            (cd apps/remote-node && go build -o bin/agent-remote-node ./cmd/agent-remote-node)
+          fi
       - name: Build & Typecheck TypeScript packages
-        run: pnpm run build
+        run: |
+          pnpm run build
+          pnpm run typecheck
       - name: Run Vitest suite
         run: pnpm run test

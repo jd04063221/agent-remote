@@ -56,10 +56,24 @@ export class MotdSentinelFilter {
   }
 }
 
+export function validateSshTarget(raw: string): string {
+  const target = raw.trim();
+  if (!target) {
+    throw new Error("SSH target must not be empty");
+  }
+  if (target.startsWith("-")) {
+    throw new Error(`Invalid SSH target "${target}": target must not start with "-"`);
+  }
+  if (/[\s\0\r\n]/.test(target)) {
+    throw new Error(`Invalid SSH target "${target}": whitespace or control characters are not allowed`);
+  }
+  return target;
+}
+
 /**
  * Builds a POSIX `sh -c` wrapper that:
  * 1. Detects Snap-confined CLIs (`/snap/bin/*`) and uses a Snap-shared base directory instead of `/tmp`
- * 2. Creates an isolated `$BASE/ar-ssh-<sid>/empty` workspace (chmod 700)
+ * 2. Creates an isolated `$BASE/ar-ssh-<sid>/empty` workspace (chmod 700, umask 077)
  * 3. Registers an EXIT/INT/TERM trap to guarantee zero remote leftovers
  * 4. Materializes any ephemeral files cleanly via base64 (safe against quoting/newlines)
  * 5. Emits `__AR_WORKDIR__=<actual path>` + MOTD sentinel right before `exec`ing the target CLI.
@@ -80,6 +94,7 @@ export function buildSshRemoteWrapperCommand(params: {
 
   const lines: string[] = [
     "set -eu",
+    "umask 077",
     'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/snap/bin:$PATH"',
     `RESOLVED_CMD="$(command -v '${shellEscape(cmdName)}' 2>/dev/null || printf '%s' '${shellEscape(cmdName)}')"`,
     'BASE_DIR="/tmp"',
@@ -188,6 +203,7 @@ export class SshSessionChannel extends EventEmitter implements RemoteSessionChan
       );
     }
 
+    const safeTarget = validateSshTarget(options.sshTarget);
     const remoteScript = buildSshRemoteWrapperCommand({
       sentinel,
       spec: options.spawnSpec,
@@ -195,9 +211,16 @@ export class SshSessionChannel extends EventEmitter implements RemoteSessionChan
       mcpToken: this.mcpBearerToken,
     });
 
-    sshArgs.push(options.sshTarget, `sh -c '${shellEscape(remoteScript)}'`);
+    // Deliver the wrapper script (including MCP token and ephemeral files) via a single
+    // base64-encoded bootstrap line on stdin rather than `ps`-visible SSH command arguments,
+    // and place `--` before the SSH target so option-like hostnames cannot inject ssh flags.
+    const stdinBootstrap =
+      "sh -c 'IFS= read -r _ar_b64 && _ar_script=\"$(printf %s \"$_ar_b64\" | base64 -d)\" && eval \"$_ar_script\"'";
+    sshArgs.push("--", safeTarget, stdinBootstrap);
 
     this.proc = spawn("ssh", sshArgs, { stdio: ["pipe", "pipe", "pipe"] });
+    this.proc.stdin.on("error", () => {});
+    this.proc.stdin.write(Buffer.from(remoteScript, "utf8").toString("base64") + "\n");
     this.proc.stdout.setEncoding("utf8");
     this.proc.stderr.setEncoding("utf8");
 

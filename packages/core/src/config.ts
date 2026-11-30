@@ -150,19 +150,76 @@ export function loadAgentRemoteConfig(options?: {
 }
 
 /**
- * Parses compact permission rule syntax such as `command(git status*)`, `write(.git/**)`, `read(**)`.
+ * Parses compact permission rule syntax such as `command(git status*)`, `write(.git/**)`, `read(**)`,
+ * or shorthand `read:.env` / `command:sudo *`.
  */
 export function parsePermissionRuleExpr(
   expr: string,
   decision: "allow" | "ask" | "deny",
 ): { action: "read" | "search" | "write" | "delete" | "command" | "mcp" | "*"; pattern: string; decision: "allow" | "ask" | "deny" } | null {
-  const m = /^(read|search|write|delete|command|mcp|\*)\((.+)\)$/.exec(expr.trim());
-  if (!m) return null;
-  return {
-    action: m[1] as "read" | "search" | "write" | "delete" | "command" | "mcp" | "*",
-    pattern: m[2]!.trim(),
-    decision,
-  };
+  const trimmed = expr.trim();
+  const paren = /^(read|search|write|delete|command|mcp|\*)\((.+)\)$/.exec(trimmed);
+  if (paren) {
+    return {
+      action: paren[1] as "read" | "search" | "write" | "delete" | "command" | "mcp" | "*",
+      pattern: paren[2]!.trim(),
+      decision,
+    };
+  }
+  const colon = /^(read|search|write|delete|command|mcp|\*):(.+)$/.exec(trimmed);
+  if (colon) {
+    return {
+      action: colon[1] as "read" | "search" | "write" | "delete" | "command" | "mcp" | "*",
+      pattern: colon[2]!.trim(),
+      decision,
+    };
+  }
+  return null;
+}
+
+/**
+ * Compiles configured permission rules into PolicyRule[] with fail-closed behavior for malformed deny rules.
+ */
+export function compileConfiguredPermissionRules(
+  permissions: AgentRemoteConfig["permissions"],
+): Array<{
+  action: "read" | "search" | "write" | "delete" | "command" | "mcp" | "*";
+  pattern: string;
+  decision: "allow" | "ask" | "deny";
+  reason?: string;
+}> {
+  const rules: Array<{
+    action: "read" | "search" | "write" | "delete" | "command" | "mcp" | "*";
+    pattern: string;
+    decision: "allow" | "ask" | "deny";
+    reason?: string;
+  }> = [];
+
+  for (const expr of permissions.deny) {
+    const parsed = parsePermissionRuleExpr(expr, "deny");
+    if (parsed) {
+      rules.push(parsed);
+    } else {
+      console.error(`[agent-remote] Invalid deny permission rule "${expr}" — failing closed.`);
+      rules.push({
+        action: "*",
+        pattern: "*",
+        decision: "deny",
+        reason: `Invalid deny permission rule "${expr}" (failed closed)`,
+      });
+    }
+  }
+  for (const expr of permissions.ask) {
+    const parsed = parsePermissionRuleExpr(expr, "ask");
+    if (parsed) rules.push(parsed);
+    else console.warn(`[agent-remote] Ignoring malformed ask permission rule "${expr}".`);
+  }
+  for (const expr of permissions.allow) {
+    const parsed = parsePermissionRuleExpr(expr, "allow");
+    if (parsed) rules.push(parsed);
+    else console.warn(`[agent-remote] Ignoring malformed allow permission rule "${expr}".`);
+  }
+  return rules;
 }
 
 export const STARTER_CONFIG_TOML = `[hub]

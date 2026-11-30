@@ -1,72 +1,146 @@
 import http from "node:http";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { normalizeTailnetEndpoint, TailnetDirectClient } from "./tailnet-client.js";
+import { describe, expect, it } from "vitest";
+import { WebSocketServer } from "ws";
+import { TailnetDirectClient } from "./tailnet-client.js";
 
-describe("normalizeTailnetEndpoint", () => {
-  it("normalizes https, http, bare hostnames, and /healthz URLs into /v1/ws", () => {
-    expect(normalizeTailnetEndpoint("https://racknerd-3e0817b.tailcf3e1.ts.net")).toBe(
-      "wss://racknerd-3e0817b.tailcf3e1.ts.net/v1/ws",
-    );
-    expect(normalizeTailnetEndpoint("https://racknerd-3e0817b.tailcf3e1.ts.net/")).toBe(
-      "wss://racknerd-3e0817b.tailcf3e1.ts.net/v1/ws",
-    );
-    expect(normalizeTailnetEndpoint("https://racknerd-3e0817b.tailcf3e1.ts.net/healthz")).toBe(
-      "wss://racknerd-3e0817b.tailcf3e1.ts.net/v1/ws",
-    );
-    expect(normalizeTailnetEndpoint("wss://racknerd-3e0817b.tailcf3e1.ts.net")).toBe(
-      "wss://racknerd-3e0817b.tailcf3e1.ts.net/v1/ws",
-    );
-    expect(normalizeTailnetEndpoint("wss://racknerd-3e0817b.tailcf3e1.ts.net/v1/ws")).toBe(
-      "wss://racknerd-3e0817b.tailcf3e1.ts.net/v1/ws",
-    );
-    expect(normalizeTailnetEndpoint("racknerd-3e0817b.tailcf3e1.ts.net")).toBe(
-      "wss://racknerd-3e0817b.tailcf3e1.ts.net/v1/ws",
-    );
-    expect(normalizeTailnetEndpoint("http://127.0.0.1:19420")).toBe(
-      "ws://127.0.0.1:19420/v1/ws",
-    );
-    expect(normalizeTailnetEndpoint("127.0.0.1:19420")).toBe(
-      "ws://127.0.0.1:19420/v1/ws",
-    );
-    expect(normalizeTailnetEndpoint("wss://box.ts.net/custom/ws")).toBe(
-      "wss://box.ts.net/custom/ws",
-    );
-    expect(normalizeTailnetEndpoint("   ")).toBe("");
-  });
-});
+describe("@agent-remote/transport TailnetDirectClient resilience", () => {
+  it("retries reconnects across multi-second server outage, survives missing-payload frames, and deduplicates seq replays", async () => {
+    let connections = 0;
+    let currentServer: http.Server | undefined;
+    let currentWss: WebSocketServer | undefined;
 
-describe("TailnetDirectClient error reporting", () => {
-  let server: http.Server;
-  let port = 0;
-
-  beforeAll(async () => {
-    server = http.createServer((_req, res) => {
-      res.writeHead(401, { "Content-Type": "text/plain" });
-      res.end("unauthorized: missing Tailscale-User-Login header");
-    });
-    await new Promise<void>((resolve) => {
-      server.listen(0, "127.0.0.1", () => {
-        const addr = server.address();
-        port = typeof addr === "object" && addr ? addr.port : 0;
-        resolve();
+    const startMockNode = async (port = 0): Promise<number> => {
+      const server = http.createServer();
+      const wss = new WebSocketServer({ server, path: "/v1/ws" });
+      wss.on("connection", (ws) => {
+        connections++;
+        ws.send(
+          JSON.stringify({
+            ch: 0,
+            type: "hello_ack",
+            payload: { nodeVersion: "0.1.5a", hostname: "mock-node", os: "linux", arch: "x64" },
+          }),
+        );
+        ws.on("message", (raw) => {
+          const frame = JSON.parse(raw.toString("utf8")) as {
+            ch: number;
+            id?: string;
+            type: string;
+            payload?: Record<string, unknown>;
+          };
+          if (frame.type === "ping") {
+            ws.send(JSON.stringify({ ch: 0, id: frame.id, type: "pong" }));
+          } else if (frame.type === "spawn_session") {
+            ws.send(
+              JSON.stringify({
+                ch: 0,
+                id: frame.id,
+                type: "session_ready",
+                payload: {
+                  sessionId: frame.payload?.sessionId,
+                  channel: 1,
+                  workdir: "/tmp/mock",
+                },
+              }),
+            );
+            setTimeout(() => {
+              // Send a malformed frame missing `payload` (must NOT throw TypeError!)
+              ws.send(JSON.stringify({ ch: 1, seq: 1, type: "session_stdout" }));
+              // Send valid seq 2 and duplicate seq 2
+              ws.send(JSON.stringify({ ch: 1, seq: 2, type: "session_stdout", payload: { data: "hello" } }));
+              ws.send(JSON.stringify({ ch: 1, seq: 2, type: "session_stdout", payload: { data: "hello" } }));
+            }, 25);
+          } else if (frame.type === "session_resume") {
+            ws.send(
+              JSON.stringify({
+                ch: 0,
+                id: frame.id,
+                type: "session_ready",
+                payload: {
+                  sessionId: frame.payload?.sessionId,
+                  channel: 1,
+                  workdir: "/tmp/mock",
+                },
+              }),
+            );
+            // Replay old seq 2 (must be ignored) and new seq 3
+            ws.send(JSON.stringify({ ch: 1, seq: 2, type: "session_stdout", payload: { data: "dup" } }));
+            ws.send(JSON.stringify({ ch: 1, seq: 3, type: "session_stdout", payload: { data: "-world" } }));
+          }
+        });
       });
-    });
-  });
 
-  afterAll(async () => {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  });
+      await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+      const addr = server.address();
+      const boundPort = typeof addr === "object" && addr ? addr.port : port;
+      currentServer = server;
+      currentWss = wss;
+      return boundPort;
+    };
 
-  it("surfaces HTTP status and response body when WebSocket upgrade is rejected", async () => {
+    const stopMockNode = async () => {
+      for (const client of currentWss?.clients ?? []) {
+        client.terminate();
+      }
+      currentWss?.close();
+      await new Promise<void>((resolve) => {
+        if (!currentServer) return resolve();
+        currentServer.close(() => resolve());
+      });
+      currentServer = undefined;
+      currentWss = undefined;
+    };
+
+    const port = await startMockNode(0);
     const client = new TailnetDirectClient({
-      hostId: "test-401",
-      endpoint: `http://127.0.0.1:${port}`,
-      autoReconnect: false,
+      hostId: "mock",
+      endpoint: `ws://127.0.0.1:${port}/v1/ws`,
+      autoReconnect: true,
+      reconnectBaseDelayMs: 80,
+      heartbeatIntervalMs: 0,
     });
-    expect(client.endpoint).toBe(`ws://127.0.0.1:${port}/v1/ws`);
-    await expect(client.connect(3000)).rejects.toThrow(
-      /HTTP 401.*missing Tailscale-User-Login header/,
-    );
-    client.close();
-  });
+
+    try {
+      await client.connect();
+      const ch = await client.spawnSession({
+        sessionId: "s-reconnect",
+        agent: "antigravity",
+        command: "cat",
+        args: [],
+        env: {},
+        ephemeralFiles: {},
+        enableMcpBridge: false,
+      });
+
+      const chunks: string[] = [];
+      ch.on("stdout", (d: string) => chunks.push(d));
+
+      await new Promise((r) => setTimeout(r, 80));
+      expect(chunks.join("")).toBe("hello");
+
+      // Take server offline long enough for multiple reconnect retries to fail, then bring it back
+      await stopMockNode();
+      await new Promise((r) => setTimeout(r, 350));
+      expect(client.isConnected()).toBe(false);
+
+      const reconnected = new Promise<void>((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error("client did not reconnect")), 5_000);
+        client.once("connected", () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+
+      await startMockNode(port);
+      await reconnected;
+      await new Promise((r) => setTimeout(r, 100));
+
+      expect(client.isConnected()).toBe(true);
+      expect(connections).toBeGreaterThanOrEqual(2);
+      expect(chunks.join("")).toBe("hello-world");
+    } finally {
+      client.close();
+      await stopMockNode();
+    }
+  }, 15_000);
 });
