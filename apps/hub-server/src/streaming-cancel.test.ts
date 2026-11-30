@@ -235,14 +235,14 @@ describe("Live subagent streaming and guaranteed turn cancellation", () => {
       });
       expect(cancelRes.status).toBe(200);
 
-      // Must transition back to idle cleanly within grace period (< 3s)
-      await waitUntil(() => hub.store.getThread(thr.id)?.status === "idle", 4000);
+      // Must transition back to idle cleanly after the 3.5s grace period
+      await waitUntil(() => hub.store.getThread(thr.id)?.status === "idle", 8000);
       const afterCancel = hub.store.listEvents(thr.id);
       expect(afterCancel.some((e) => e.kind === "turn_cancelled")).toBe(true);
 
       // --- 3. Subsequent turn on same thread works seamlessly after cancellation ---
       await hub.sendPrompt(thr.id, { prompt: "SAY_OK" });
-      await waitUntil(() => hub.store.getThread(thr.id)?.status === "idle", 5000);
+      await waitUntil(() => hub.store.getThread(thr.id)?.status === "idle", 8000);
       const finalEvents = hub.store.listEvents(thr.id);
       expect(
         finalEvents.some(

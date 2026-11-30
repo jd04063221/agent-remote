@@ -6,8 +6,27 @@ import {
 } from "./types.js";
 
 const EFFORT_SUFFIX_RE = /-(off|minimal|low|medium|high|xhigh|max)$/;
-const DISPLAY_EFFORT_RE = /\s*\((Off|Minimal|Low|Medium|High|XHigh|Extra|Max)\)\s*$/i;
+const DISPLAY_EFFORT_WORDS = new Set([
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "extra",
+  "max",
+]);
 const ANSI_ESCAPE_RE = /\x1B\[[0-9;]*[A-Za-z]/g;
+
+function stripTrailingDisplayEffort(label: string): string {
+  const trimmed = label.trim();
+  if (!trimmed.endsWith(")")) return trimmed;
+  const openIdx = trimmed.lastIndexOf("(");
+  if (openIdx === -1) return trimmed;
+  const inside = trimmed.slice(openIdx + 1, -1).trim().toLowerCase();
+  if (!DISPLAY_EFFORT_WORDS.has(inside)) return trimmed;
+  return trimmed.slice(0, openIdx).trim();
+}
 
 function normalizeEffort(raw: string): ThinkingEffort | undefined {
   const lower = raw.trim().toLowerCase();
@@ -77,7 +96,7 @@ export function parseAgyModelsOutput(rawOutput: string): ModelCatalogEntry[] {
     const suffixMatch = EFFORT_SUFFIX_RE.exec(slug);
     const effort = suffixMatch ? normalizeEffort(suffixMatch[1]!) : undefined;
     const baseId = effort ? slug.slice(0, -suffixMatch![0].length) : slug;
-    const baseDisplay = effort ? label.replace(DISPLAY_EFFORT_RE, "").trim() : label;
+    const baseDisplay = effort ? stripTrailingDisplayEffort(label) : label;
 
     let entry = grouped.get(baseId);
     if (!entry) {
@@ -158,9 +177,7 @@ export function parseAgySessionNewCatalog(result: AgySessionNewResult): {
     const suffixMatch = EFFORT_SUFFIX_RE.exec(item.modelId);
     const effort = suffixMatch ? normalizeEffort(suffixMatch[1]!) : undefined;
     const baseId = effort ? item.modelId.slice(0, -suffixMatch![0].length) : item.modelId;
-    const baseName = effort
-      ? item.name.replace(DISPLAY_EFFORT_RE, "").trim()
-      : item.name;
+    const baseName = effort ? stripTrailingDisplayEffort(item.name) : item.name;
 
     let bucket = variantsByBase.get(baseId);
     if (!bucket) {

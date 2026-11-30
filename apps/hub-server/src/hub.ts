@@ -502,9 +502,7 @@ export class AgentRemoteHub {
     const hasExplicitPort = raw.startsWith("[")
       ? raw.includes("]:")
       : raw.includes(":");
-    const hostWithoutPort = raw.startsWith("[")
-      ? raw.replace(/:\d+$/, "")
-      : raw.replace(/:\d+$/, "");
+    const hostWithoutPort = hasExplicitPort ? raw.slice(0, raw.lastIndexOf(":")) : raw;
     if (hasExplicitPort && !raw.endsWith(portSuffix)) {
       return false;
     }
@@ -2577,16 +2575,38 @@ export class AgentRemoteHub {
         return sendJson(res, ok ? 200 : 404, { ok });
       }
 
-      // Serve built static Web UI when available
+      // Serve built static Web UI when available (strictly confined inside webDistDir)
       if (this.webDistDir && fs.existsSync(this.webDistDir)) {
-        const safeRel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
-        let target = path.join(this.webDistDir, safeRel);
+        const rootDir = fs.realpathSync(this.webDistDir);
+        const rootPrefix = rootDir.endsWith(path.sep) ? rootDir : rootDir + path.sep;
+        let decodedPath: string;
+        try {
+          decodedPath = decodeURIComponent(pathname);
+        } catch {
+          return sendJson(res, 400, { error: "Invalid path encoding" });
+        }
+        if (decodedPath.includes("\0")) {
+          return sendJson(res, 400, { error: "Invalid path" });
+        }
+        const safeRel = decodedPath === "/" ? "index.html" : decodedPath.replace(/^\/+/, "");
+        const resolved = path.resolve(rootDir, safeRel);
+        if (resolved !== rootDir && !resolved.startsWith(rootPrefix)) {
+          return sendJson(res, 403, { error: "Forbidden path" });
+        }
+        let target = resolved;
         if (!fs.existsSync(target) || fs.statSync(target).isDirectory()) {
-          target = path.join(this.webDistDir, "index.html");
+          target = path.resolve(rootDir, "index.html");
         }
         if (fs.existsSync(target)) {
-          res.writeHead(200, { "Content-Type": guessMime(target) });
-          fs.createReadStream(target).pipe(res);
+          const realTarget = fs.realpathSync(target);
+          if (!realTarget.startsWith(rootPrefix)) {
+            return sendJson(res, 403, { error: "Forbidden path" });
+          }
+          res.writeHead(200, {
+            "Content-Type": guessMime(realTarget),
+            "X-Content-Type-Options": "nosniff",
+          });
+          fs.createReadStream(realTarget).pipe(res);
           return;
         }
       }

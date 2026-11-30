@@ -12,6 +12,7 @@ class MockStdioChannel extends EventEmitter implements RemoteSessionChannel {
   readonly channel = 1;
   readonly workdir: string;
   readonly written: Array<Record<string, unknown>> = [];
+  private waiters: Array<() => void> = [];
 
   constructor(workdir: string) {
     super();
@@ -23,7 +24,20 @@ class MockStdioChannel extends EventEmitter implements RemoteSessionChannel {
       const trimmed = line.trim();
       if (!trimmed) continue;
       this.written.push(JSON.parse(trimmed) as Record<string, unknown>);
+      for (const w of this.waiters.splice(0)) w();
     }
+  }
+
+  async nextWritten(timeoutMs = 3000): Promise<Record<string, unknown>> {
+    if (this.written.length > 0) return this.written.shift()!;
+    await new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("Timed out waiting for ACP stdio write")), timeoutMs);
+      this.waiters.push(() => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+    return this.written.shift()!;
   }
 
   kill(): void {}
@@ -44,7 +58,7 @@ describe("AcpRemoteSession ACP v1 stdio protocol conformance", () => {
   });
 
   it("advertises terminal: false, returns raw file text for fs/read_text_file, and blocks rawInput permission spoofing", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ar-acp-proto-"));
+    const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ar-acp-proto-")));
     dirs.push(tmp);
     fs.writeFileSync(path.join(tmp, "demo.txt"), "alpha\nbeta\ngamma\n", "utf8");
 
@@ -62,7 +76,7 @@ describe("AcpRemoteSession ACP v1 stdio protocol conformance", () => {
 
     // 1. initialize declares terminal: false (terminal commands go through local MCP)
     const initPromise = acp.initialize();
-    const initReq = ch.written.shift() as {
+    const initReq = (await ch.nextWritten()) as {
       id: number;
       method: string;
       params: { clientCapabilities: { terminal: boolean; fs: { readTextFile: boolean; writeTextFile: boolean } } };
@@ -83,8 +97,7 @@ describe("AcpRemoteSession ACP v1 stdio protocol conformance", () => {
       method: "fs/read_text_file",
       params: { path: "demo.txt" },
     });
-    await new Promise((r) => setTimeout(r, 20));
-    const readFullRes = ch.written.shift() as { id: number; result: { content: string } };
+    const readFullRes = (await ch.nextWritten()) as { id: number; result: { content: string } };
     expect(readFullRes.id).toBe(101);
     expect(readFullRes.result.content).toBe("alpha\nbeta\ngamma\n");
 
@@ -95,8 +108,7 @@ describe("AcpRemoteSession ACP v1 stdio protocol conformance", () => {
       method: "fs/read_text_file",
       params: { path: "demo.txt", line: 2, limit: 2 },
     });
-    await new Promise((r) => setTimeout(r, 20));
-    const readSliceRes = ch.written.shift() as { id: number; result: { content: string } };
+    const readSliceRes = (await ch.nextWritten()) as { id: number; result: { content: string } };
     expect(readSliceRes.id).toBe(102);
     expect(readSliceRes.result.content).toBe("beta\ngamma");
 
@@ -117,8 +129,7 @@ describe("AcpRemoteSession ACP v1 stdio protocol conformance", () => {
         ],
       },
     });
-    await new Promise((r) => setTimeout(r, 20));
-    const spoofRes = ch.written.shift() as {
+    const spoofRes = (await ch.nextWritten()) as {
       id: number;
       result: { outcome: { outcome: string; optionId?: string } };
     };
@@ -142,8 +153,7 @@ describe("AcpRemoteSession ACP v1 stdio protocol conformance", () => {
         ],
       },
     });
-    await new Promise((r) => setTimeout(r, 20));
-    const mcpRes = ch.written.shift() as {
+    const mcpRes = (await ch.nextWritten()) as {
       id: number;
       result: { outcome: { outcome: string; optionId?: string } };
     };

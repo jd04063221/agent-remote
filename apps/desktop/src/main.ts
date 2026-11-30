@@ -108,7 +108,7 @@ const lifecycle = createDesktopLifecycle({
     }
   },
   createBrowserWindow({ title, icon }) {
-    return new BrowserWindow({
+    const win = new BrowserWindow({
       width: 1460,
       height: 920,
       minWidth: 1080,
@@ -123,6 +123,31 @@ const lifecycle = createDesktopLifecycle({
         sandbox: true,
       },
     });
+    win.webContents.setWindowOpenHandler(({ url }) => {
+      try {
+        const parsed = new URL(url);
+        if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+          void shell.openExternal(url);
+        }
+      } catch {
+        // ignore invalid URLs
+      }
+      return { action: "deny" };
+    });
+    win.webContents.on("will-navigate", (event, url) => {
+      try {
+        const parsed = new URL(url);
+        const isLocalHub =
+          parsed.protocol === "http:" &&
+          (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1");
+        if (!isLocalHub) {
+          event.preventDefault();
+        }
+      } catch {
+        event.preventDefault();
+      }
+    });
+    return win;
   },
   createTray(icon) {
     return new Tray(icon as NativeImage);

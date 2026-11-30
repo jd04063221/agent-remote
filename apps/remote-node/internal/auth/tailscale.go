@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -160,7 +161,7 @@ func (a *Authenticator) verifyTailscaledWhoIs(r *http.Request) (Identity, error)
 			LoginName string `json:"LoginName"`
 		} `json:"UserProfile"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&parsed); err != nil {
 		return Identity{}, fmt.Errorf("invalid whois response: %w", err)
 	}
 
@@ -198,7 +199,7 @@ func (a *Authenticator) checkAllowedUser(user string) error {
 		return nil
 	}
 	if _, ok := a.cfg.AllowedUsers[user]; !ok {
-		return fmt.Errorf("user %q is not in allowed tailnet user list", user)
+		return errors.New("user is not in allowed tailnet user list")
 	}
 	return nil
 }

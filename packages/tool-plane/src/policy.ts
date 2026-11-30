@@ -45,18 +45,15 @@ export type ApprovalCallback = (req: ApprovalRequest) => Promise<ApprovalOutcome
 
 // Always blocked in every mode to prevent catastrophic irreversible system destruction.
 const CATASTROPHIC_COMMAND_PATTERNS: Array<{ re: RegExp; reason: string }> = [
-  { re: /(^|[;&|(`\n\r]\s*|\$\(\s*)mkfs(\.[a-z0-9]+)?\s+/, reason: "filesystem formatting blocked" },
-  { re: /:\(\)\s*\{\s*:\|:\s*&\s*\}\s*;\s*:/, reason: "fork bomb blocked" },
-  { re: /(^|[;&|(`\n\r]\s*|\$\(\s*)(remove-item|ri|rd|rmdir)\b.*\s+([a-zA-Z]:\\(\s|$|\*)|\/(\s|$))/i, reason: "destructive Windows root deletion blocked" },
-  { re: /(^|[;&|(`\n\r]\s*|\$\(\s*)format(\.com)?\s+[a-zA-Z]:/i, reason: "disk formatting blocked" },
+  { re: /(?:^|[;&|(`\n\r][ \t]*|\$\([ \t]*)mkfs(?:\.[a-z0-9]+)?[ \t]+/, reason: "filesystem formatting blocked" },
+  { re: /:\(\)[ \t]*\{[ \t]*:\|:[ \t]*&[ \t]*\}[ \t]*;[ \t]*:/, reason: "fork bomb blocked" },
+  { re: /(?:^|[;&|(`\n\r][ \t]*|\$\([ \t]*)format(?:\.com)?[ \t]+[a-zA-Z]:/i, reason: "disk formatting blocked" },
 ];
 
 // Blocked in workspace-scoped modes; permitted when the user explicitly selects `full-access`.
 const PRIVILEGED_COMMAND_PATTERNS: Array<{ re: RegExp; reason: string }> = [
-  { re: /(^|[;&|(`\n\r]\s*|\$\(\s*|env\s+)(sudo|doas|pkexec)(\s|$)/, reason: "privileged execution blocked by policy" },
-  { re: /(^|[;&|(`\n\r]\s*|\$\(\s*)su(\s+-|\s+root\b)/, reason: "privileged su execution blocked by policy" },
-  { re: /(curl|wget)\s+[^|]+\|\s*(ba|z|da)?sh(\s|$)/, reason: "piping remote script to shell blocked" },
-  { re: /(irm|iwr|invoke-restmethod|invoke-webrequest)\s+[^|]+\|\s*(iex|invoke-expression)(\s|$)/i, reason: "piping remote script to PowerShell Invoke-Expression blocked" },
+  { re: /(?:^|[;&|(`\n\r][ \t]*|\$\([ \t]*|env[ \t]+)(?:sudo|doas|pkexec)(?:[ \t]|$)/, reason: "privileged execution blocked by policy" },
+  { re: /(?:^|[;&|(`\n\r][ \t]*|\$\([ \t]*)su(?:[ \t]+-|[ \t]+root\b)/, reason: "privileged su execution blocked by policy" },
 ];
 
 // Host credential / sensitive system paths blocked outside `full-access`.
@@ -129,12 +126,117 @@ function splitSimpleTokens(input: string): string[] | null {
   return tokens;
 }
 
+function trimWrapperChars(input: string): string {
+  let start = 0;
+  let end = input.length;
+  while (start < end) {
+    const ch = input[start]!;
+    if (ch === "(" || ch === "`" || ch === "$" || ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      start++;
+    } else {
+      break;
+    }
+  }
+  while (end > start) {
+    const ch = input[end - 1]!;
+    if (ch === ")" || ch === "`" || ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      end--;
+    } else {
+      break;
+    }
+  }
+  return input.slice(start, end).trim();
+}
+
+function trimTrailingSlashes(input: string): string {
+  let end = input.length;
+  while (end > 0 && input[end - 1] === "/") {
+    end--;
+  }
+  return input.slice(0, end);
+}
+
+function stripOuterQuotes(tok: string): string {
+  if (tok.length >= 2) {
+    const first = tok[0];
+    const last = tok[tok.length - 1];
+    if ((first === "'" && last === "'") || (first === '"' && last === '"')) {
+      return tok.slice(1, -1);
+    }
+  }
+  return tok;
+}
+
+function isCatastrophicWindowsDelete(command: string): boolean {
+  const segments = command.split(/[;&|\r\n]+/);
+  for (const rawSeg of segments) {
+    const seg = trimWrapperChars(rawSeg);
+    if (!seg) continue;
+    const tokens = seg.split(/\s+/);
+    const bin = stripOuterQuotes(tokens[0] ?? "").toLowerCase();
+    if (bin !== "remove-item" && bin !== "ri" && bin !== "rd" && bin !== "rmdir") {
+      continue;
+    }
+    for (let i = 1; i < tokens.length; i++) {
+      const arg = stripOuterQuotes(tokens[i]!);
+      if (arg === "/" || /^[a-zA-Z]:\\\*?$/.test(arg)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function detectRemotePipeToShell(command: string): string | null {
+  const statements = command.split(/[;&\r\n]+/);
+  for (const stmt of statements) {
+    if (!stmt.includes("|")) continue;
+    const stages = stmt.split("|").map((s) => trimWrapperChars(s));
+    for (let i = 0; i + 1 < stages.length; i++) {
+      const leftTokens = stages[i]!.split(/\s+/).filter(Boolean);
+      const rightTokens = stages[i + 1]!.split(/\s+/).filter(Boolean);
+      if (leftTokens.length === 0 || rightTokens.length === 0) continue;
+      let leftIdx = 0;
+      while (leftIdx < leftTokens.length && (leftTokens[leftIdx] === "env" || leftTokens[leftIdx] === "command")) {
+        leftIdx++;
+      }
+      const leftBin = stripOuterQuotes(leftTokens[leftIdx] ?? "").toLowerCase();
+      let rightIdx = 0;
+      while (
+        rightIdx < rightTokens.length &&
+        (rightTokens[rightIdx] === "env" || rightTokens[rightIdx] === "sudo" || rightTokens[rightIdx] === "command")
+      ) {
+        rightIdx++;
+      }
+      const rightBinRaw = stripOuterQuotes(rightTokens[rightIdx] ?? "").toLowerCase();
+      const rightBin = rightBinRaw.replace(/^\/(?:usr\/)?bin\//, "");
+
+      if (
+        (leftBin === "curl" || leftBin === "wget") &&
+        (rightBin === "sh" || rightBin === "bash" || rightBin === "zsh" || rightBin === "dash")
+      ) {
+        return "piping remote script to shell blocked";
+      }
+      if (
+        (leftBin === "irm" ||
+          leftBin === "iwr" ||
+          leftBin === "invoke-restmethod" ||
+          leftBin === "invoke-webrequest") &&
+        (rightBin === "iex" || rightBin === "invoke-expression")
+      ) {
+        return "piping remote script to PowerShell Invoke-Expression blocked";
+      }
+    }
+  }
+  return null;
+}
+
 function isCatastrophicRm(command: string): boolean {
   // Split across common command separators and strip subshell wrappers so `(rm -fr /)`
   // or `echo ok; rm -r -f ~` are inspected token-by-token.
   const segments = command.split(/[;&|\r\n]+/);
   for (const rawSeg of segments) {
-    const seg = rawSeg.replace(/^[(\s`$]+/, "").replace(/[)\s`]+$/, "").trim();
+    const seg = trimWrapperChars(rawSeg);
     if (!seg) continue;
     const tokens = seg.split(/\s+/);
     let idx = 0;
@@ -161,11 +263,11 @@ function isCatastrophicRm(command: string): boolean {
         if (/[rR]/.test(tok.slice(1))) hasRecursive = true;
         continue;
       }
-      paths.push(tok.replace(/^['"]|['"]$/g, ""));
+      paths.push(stripOuterQuotes(tok));
     }
     if (!hasRecursive) continue;
     for (const p of paths) {
-      const cleaned = p.replace(/\/+$/, "") || "/";
+      const cleaned = trimTrailingSlashes(p) || "/";
       if (
         cleaned === "/" ||
         cleaned === "/*" ||
@@ -263,12 +365,19 @@ export class PolicyEngine {
       if (isCatastrophicRm(target)) {
         return { decision: "deny", reason: "destructive root/home deletion blocked", signature };
       }
+      if (isCatastrophicWindowsDelete(target)) {
+        return { decision: "deny", reason: "destructive Windows root deletion blocked", signature };
+      }
       for (const guard of CATASTROPHIC_COMMAND_PATTERNS) {
         if (guard.re.test(target)) {
           return { decision: "deny", reason: guard.reason, signature };
         }
       }
       if (this.mode !== "full-access") {
+        const pipeReason = detectRemotePipeToShell(target);
+        if (pipeReason) {
+          return { decision: "deny", reason: pipeReason, signature };
+        }
         for (const guard of PRIVILEGED_COMMAND_PATTERNS) {
           if (guard.re.test(target)) {
             return { decision: "deny", reason: guard.reason, signature };

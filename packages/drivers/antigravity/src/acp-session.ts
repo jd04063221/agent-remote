@@ -434,7 +434,10 @@ export class AcpRemoteSession extends EventEmitter {
   private mapAcpPathToLocal(rawPath: string): string {
     const trimmed = rawPath.trim();
     if (!trimmed) return trimmed;
-    const normWorkdir = this.channel.workdir.replaceAll("\\", "/").replace(/\/+$/, "");
+    let normWorkdir = this.channel.workdir.replaceAll("\\", "/");
+    while (normWorkdir.endsWith("/")) {
+      normWorkdir = normWorkdir.slice(0, -1);
+    }
     const normInput = trimmed.replaceAll("\\", "/");
     if (normWorkdir && normInput.startsWith(normWorkdir + "/")) {
       return normInput.slice(normWorkdir.length + 1);

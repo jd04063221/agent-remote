@@ -185,13 +185,14 @@ jobs:
         shell: bash
         env:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
+          EB_FLAG: ${{ matrix.eb_flag }}
         run: |
           cd desktop-stage/builder
           npm init -y
           npm install --no-audit --no-fund electron@45.5.0 electron-builder@26.18.0
           ELECTRON_VER=$(node -p "require('./node_modules/electron/package.json').version")
           cd ../desktop
-          ../builder/node_modules/.bin/electron-builder --config electron-builder.yml ${{ matrix.eb_flag }} --publish never -c.electronVersion="$ELECTRON_VER"
+          ../builder/node_modules/.bin/electron-builder --config electron-builder.yml "$EB_FLAG" --publish never -c.electronVersion="$ELECTRON_VER"
           node -e '
             const fs = require("node:fs");
             const path = require("node:path");
@@ -210,8 +211,10 @@ jobs:
           '
       - name: Smoke test bundled ar / agent-remote CLI
         shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
         run: |
-          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+          if [ "$MATRIX_OS" = "windows-latest" ]; then
             OUT="$(cmd.exe //c 'desktop-stage\desktop\release\win-unpacked\resources\bin\ar.cmd --version' | tr -d '\r')"
             echo "Windows ar.cmd: $OUT"
             echo "$OUT" | grep -q "agent-remote (ar)"
@@ -221,7 +224,7 @@ jobs:
             BASH_OUT="$("desktop-stage/desktop/release/win-unpacked/resources/bin/ar" --version | tr -d '\r')"
             echo "Windows Git Bash ar: $BASH_OUT"
             echo "$BASH_OUT" | grep -q "agent-remote (ar)"
-          elif [ "${{ matrix.os }}" = "macos-latest" ]; then
+          elif [ "$MATRIX_OS" = "macos-latest" ]; then
             ls -la desktop-stage/desktop/release
             AR_BIN="$(find desktop-stage/desktop/release -maxdepth 6 -path '*/mac-arm64/*.app/Contents/Resources/bin/ar' | head -n 1 || true)"
             if [ -z "$AR_BIN" ]; then
@@ -267,29 +270,39 @@ jobs:
           merge-multiple: true
       - name: Resolve release tag
         id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "name=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG_VAL="$INPUT_TAG"
           else
-            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            TAG_VAL="${GITHUB_REF_NAME}"
           fi
+          if ! printf '%s' "$TAG_VAL" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-]?[0-9A-Za-z.-]+)?$'; then
+            echo "Invalid release tag format: $TAG_VAL" >&2
+            exit 1
+          fi
+          printf 'name=%s\n' "$TAG_VAL" >> "$GITHUB_OUTPUT"
       - name: Retract superseded legacy releases for v0.1.5a security baseline
         if: steps.tag.outputs.name == 'v0.1.5a'
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           for old_tag in v0.1.0 v0.1.1 v0.1.2 v0.1.3 v0.1.4 v0.1.5; do
-            gh release delete "$old_tag" --repo "${{ github.repository }}" --yes --cleanup-tag || true
+            gh release delete "$old_tag" --repo "$GH_REPO" --yes --cleanup-tag || true
             git tag -d "$old_tag" 2>/dev/null || true
           done
       - name: Generate release notes comparing against previous version
         env:
           RELEASE_TAG: ${{ steps.tag.outputs.name }}
+          GH_REPO: ${{ github.repository }}
         run: |
           if [ "$RELEASE_TAG" = "v0.1.5a" ]; then
-            node scripts/extract-release-notes.mjs --tag "$RELEASE_TAG" --repo "${{ github.repository }}" --standalone --out release-notes.md
+            node scripts/extract-release-notes.mjs --tag "$RELEASE_TAG" --repo "$GH_REPO" --standalone --out release-notes.md
           else
-            node scripts/extract-release-notes.mjs --tag "$RELEASE_TAG" --repo "${{ github.repository }}" --out release-notes.md
+            node scripts/extract-release-notes.mjs --tag "$RELEASE_TAG" --repo "$GH_REPO" --out release-notes.md
           fi
           cat release-notes.md
       - name: Create GitHub Release

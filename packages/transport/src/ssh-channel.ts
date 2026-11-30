@@ -40,17 +40,34 @@ export class MotdSentinelFilter {
   push(chunk: string): string {
     if (this.unlocked) return chunk;
     this.buffer += chunk;
-    const match = new RegExp(`${escapeRegExp(this.sentinel)}\\r?\\n`).exec(this.buffer);
-    if (!match || match.index === undefined) return "";
+    let searchFrom = 0;
+    let matchIdx = -1;
+    let afterLen = 0;
+    while (true) {
+      const idx = this.buffer.indexOf(this.sentinel, searchFrom);
+      if (idx === -1) return "";
+      const after = idx + this.sentinel.length;
+      if (this.buffer[after] === "\n") {
+        matchIdx = idx;
+        afterLen = after + 1;
+        break;
+      }
+      if (this.buffer[after] === "\r" && this.buffer[after + 1] === "\n") {
+        matchIdx = idx;
+        afterLen = after + 2;
+        break;
+      }
+      searchFrom = idx + 1;
+    }
 
-    const pre = this.buffer.slice(0, match.index);
+    const pre = this.buffer.slice(0, matchIdx);
     const wdMatch = /__AR_WORKDIR__=([^\r\n]+)/.exec(pre);
     if (wdMatch?.[1]) {
       this.discoveredWorkdir = wdMatch[1].trim();
     }
 
     this.unlocked = true;
-    const rest = this.buffer.slice(match.index + match[0].length);
+    const rest = this.buffer.slice(afterLen);
     this.buffer = "";
     return rest;
   }
@@ -106,7 +123,14 @@ export function buildSshRemoteWrapperCommand(params: {
 
   for (const [rel, rawContent] of Object.entries(params.spec.ephemeralFiles ?? {})) {
     const cleanRel = rel.replace(/^\/+/, "");
-    if (cleanRel.includes("..")) continue;
+    if (
+      !cleanRel ||
+      cleanRel.includes("\\") ||
+      cleanRel.includes("\0") ||
+      cleanRel.split("/").some((seg) => seg === "..")
+    ) {
+      continue;
+    }
     const b64 = Buffer.from(replacePlaceholders(rawContent), "utf8").toString("base64");
     const dir = cleanRel.includes("/") ? cleanRel.slice(0, cleanRel.lastIndexOf("/")) : "";
     if (dir) {
@@ -310,8 +334,4 @@ export class SshSessionChannel extends EventEmitter implements RemoteSessionChan
 
 function shellEscape(s: string): string {
   return s.replaceAll("'", "'\\''");
-}
-
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }

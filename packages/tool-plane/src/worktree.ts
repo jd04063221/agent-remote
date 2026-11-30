@@ -64,20 +64,42 @@ export class WorktreeManager {
   }
 
   async createWorktree(branchName: string, baseRef = "HEAD"): Promise<WorktreeInfo> {
-    const safeName = branchName.replace(/[^a-zA-Z0-9._/-]/g, "-").replace(/\//g, "__");
+    const trimmedBranch = branchName.trim();
+    if (
+      !trimmedBranch ||
+      trimmedBranch.startsWith("-") ||
+      trimmedBranch.includes("..") ||
+      trimmedBranch.includes("\0")
+    ) {
+      throw new Error(`Invalid git worktree branch name: "${branchName}"`);
+    }
+    if (baseRef.startsWith("-") || baseRef.includes("\0")) {
+      throw new Error(`Invalid git base ref: "${baseRef}"`);
+    }
+    const safeName = trimmedBranch
+      .replace(/[^a-zA-Z0-9._/-]/g, "-")
+      .replace(/\//g, "__")
+      .replace(/^\.+/, "");
+    if (!safeName) {
+      throw new Error(`Invalid git worktree directory name for branch "${branchName}"`);
+    }
     fs.mkdirSync(this.worktreesDir, { recursive: true });
-    const targetPath = path.join(this.worktreesDir, safeName);
+    const baseDir = path.resolve(this.worktreesDir);
+    const targetPath = path.resolve(baseDir, safeName);
+    if (!targetPath.startsWith(baseDir + path.sep)) {
+      throw new Error(`Worktree path escapes worktrees directory: "${targetPath}"`);
+    }
 
     if (fs.existsSync(targetPath)) {
       const existing = (await this.listWorktrees()).find(
-        (w) => path.resolve(w.path) === path.resolve(targetPath),
+        (w) => path.resolve(w.path) === targetPath,
       );
       if (existing) return existing;
     }
 
-    await this.git(["worktree", "add", "-b", branchName, targetPath, baseRef]);
+    await this.git(["worktree", "add", "-b", trimmedBranch, "--", targetPath, baseRef]);
     const head = (await this.git(["rev-parse", "HEAD"], targetPath)).trim();
-    return { path: targetPath, branch: branchName, head, isMain: false };
+    return { path: targetPath, branch: trimmedBranch, head, isMain: false };
   }
 
   async removeWorktree(worktreePath: string, force = false): Promise<void> {

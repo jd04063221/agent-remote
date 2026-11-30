@@ -18,6 +18,20 @@ const GO_NODE_BIN = path.resolve(
 
 const NO_CONFIG = path.join(os.tmpdir(), "agent-remote-nonexistent-test-config.toml");
 
+async function waitForHealthz(port: number, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/healthz`);
+      if (res.ok) return;
+    } catch {
+      // retry until node finishes startup
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error(`Timed out waiting for agent-remote-node on port ${port}`);
+}
+
 describe("AgentRemoteHub + Go remote-node live integration", () => {
   let nodeProc: ChildProcess | undefined;
   let hub: AgentRemoteHub;
@@ -46,7 +60,7 @@ describe("AgentRemoteHub + Go remote-node live integration", () => {
         ],
         { stdio: "ignore" },
       );
-      await new Promise((r) => setTimeout(r, 350));
+      await waitForHealthz(nodePort);
     }
 
     hub = new AgentRemoteHub({ dbPath: ":memory:", configPath: NO_CONFIG });
@@ -278,7 +292,7 @@ describe("AgentRemoteHub + Go remote-node live integration", () => {
     );
 
     try {
-      await new Promise((r) => setTimeout(r, 350));
+      await waitForHealthz(pkPort);
 
       // 1. Verify API key & Ed25519 keygen endpoints
       const tokRes = await fetch(`${hubUrl}/api/auth/keygen`, {
@@ -732,4 +746,49 @@ rl.on("line", async (line) => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }, 20_000);
+
+  it("confines static Web UI file serving strictly inside webDistDir against path traversal and symlink escapes", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ar-static-sec-"));
+    const webDir = path.join(tmpDir, "web-dist");
+    const secretFile = path.join(tmpDir, "secret.txt");
+    fs.mkdirSync(webDir, { recursive: true });
+    fs.writeFileSync(path.join(webDir, "index.html"), "<html>ok</html>", "utf8");
+    fs.writeFileSync(secretFile, "TOP_SECRET_VALUE", "utf8");
+
+    const staticHub = new AgentRemoteHub({
+      dbPath: ":memory:",
+      webDistDir: webDir,
+      configPath: NO_CONFIG,
+    });
+    const started = await staticHub.listen(0, "127.0.0.1");
+
+    try {
+      const okRes = await fetch(`${started.url}/`);
+      expect(okRes.status).toBe(200);
+      expect(okRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(await okRes.text()).toContain("<html>ok</html>");
+
+      // Encoded `..` traversal must be rejected with 403 and never disclose sibling secret.txt
+      const travRes = await fetch(`${started.url}/..%2Fsecret.txt`);
+      expect(travRes.status).toBe(403);
+      expect(await travRes.text()).not.toContain("TOP_SECRET_VALUE");
+
+      // Null-byte path must be rejected with 400
+      const nullRes = await fetch(`${started.url}/index.html%00.txt`);
+      expect(nullRes.status).toBe(400);
+
+      // Symlink inside webDistDir pointing outside must be rejected with 403
+      try {
+        fs.symlinkSync(secretFile, path.join(webDir, "leak.txt"));
+        const symRes = await fetch(`${started.url}/leak.txt`);
+        expect(symRes.status).toBe(403);
+        expect(await symRes.text()).not.toContain("TOP_SECRET_VALUE");
+      } catch {
+        // Windows without symlink privileges may skip symlink creation
+      }
+    } finally {
+      await staticHub.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

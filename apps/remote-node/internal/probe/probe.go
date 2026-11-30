@@ -217,6 +217,11 @@ func DiscoverCatalog(ctx context.Context, req protocol.CatalogReqPayload) protoc
 		return res
 	}
 
+	if strings.ContainsAny(bin, "\x00\r\n") || strings.Contains(bin, "..") {
+		res.Error = "invalid binary path"
+		return res
+	}
+
 	tctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 

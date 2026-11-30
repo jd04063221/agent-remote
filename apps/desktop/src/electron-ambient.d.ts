@@ -57,7 +57,16 @@ declare module "electron" {
     };
   }
 
+  export interface WebContents {
+    setWindowOpenHandler(
+      handler: (details: { url: string }) => { action: "deny" | "allow" },
+    ): void;
+    on(event: "will-navigate", listener: (event: Event, url: string) => void): this;
+    on(event: string, listener: (...args: unknown[]) => void): this;
+  }
+
   export class BrowserWindow {
+    readonly webContents: WebContents;
     constructor(options?: BrowserWindowConstructorOptions);
     loadURL(url: string): Promise<void>;
     on(event: string, listener: (...args: unknown[]) => void): this;

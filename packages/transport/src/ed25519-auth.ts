@@ -23,7 +23,10 @@ function buildSshEd25519Blob(rawPub: Buffer): Buffer {
 }
 
 function computeSshFingerprint(blob: Buffer): string {
-  const hash = crypto.createHash("sha256").update(blob).digest("base64").replace(/=+$/, "");
+  let hash = crypto.createHash("sha256").update(blob).digest("base64");
+  while (hash.endsWith("=")) {
+    hash = hash.slice(0, -1);
+  }
   return `SHA256:${hash}`;
 }
 

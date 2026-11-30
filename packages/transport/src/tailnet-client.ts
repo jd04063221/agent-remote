@@ -42,7 +42,10 @@ export function normalizeTailnetEndpoint(raw: string): string {
     } else if (parsed.protocol === "http:") {
       parsed.protocol = "ws:";
     }
-    const cleanPath = parsed.pathname.replace(/\/+$/, "");
+    let cleanPath = parsed.pathname;
+    while (cleanPath.endsWith("/")) {
+      cleanPath = cleanPath.slice(0, -1);
+    }
     if (cleanPath === "" || cleanPath === "/healthz") {
       parsed.pathname = "/v1/ws";
     }

@@ -29,16 +29,67 @@ export type MdBlock =
 const ESCAPABLE_ASCII = /^[\\`*_{}[\]()#+\-.!~|><]/;
 const WORD_CHAR = /[A-Za-z0-9_]/;
 const SAFE_URL_RE = /^(?:https?:\/\/|mailto:)/i;
-const HR_RE = /^\s{0,3}(?:(\*\s*){3,}|(-\s*){3,}|(_\s*){3,})$/;
-const HEADING_RE = /^\s{0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*#*[ \t]*$/;
-const FENCE_OPEN_RE = /^\s{0,3}(`{3,}|~{3,})[ \t]*([^\s`~]*).*$/;
-const BLOCKQUOTE_RE = /^\s{0,3}>[ \t]?(.*)$/;
+const FENCE_OPEN_RE = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*([^\s`~]*)/;
+const BLOCKQUOTE_RE = /^[ \t]{0,3}>[ \t]?(.*)$/;
 const UL_ITEM_RE = /^([ \t]*)([-*+])[ \t]+(.*)$/;
 const OL_ITEM_RE = /^([ \t]*)(\d{1,9})\.[ \t]+(.*)$/;
 const TASK_RE = /^\[( |x|X)\][ \t]+(.*)$/;
-const ALERT_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$/i;
-const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
-const TABLE_SEP_SINGLE_RE = /^\s*\|\s*:?-{3,}:?\s*\|\s*$/;
+const ALERT_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]$/i;
+const TABLE_CELL_SEP_RE = /^:?-{3,}:?$/;
+
+function isHorizontalRule(line: string): boolean {
+  let i = 0;
+  while (i < line.length && i < 3 && (line[i] === " " || line[i] === "\t")) i++;
+  let marker = "";
+  let count = 0;
+  for (; i < line.length; i++) {
+    const ch = line[i]!;
+    if (ch === " " || ch === "\t") continue;
+    if (ch !== "*" && ch !== "-" && ch !== "_") return false;
+    if (!marker) marker = ch;
+    else if (ch !== marker) return false;
+    count++;
+  }
+  return count >= 3;
+}
+
+function parseAtxHeading(
+  line: string,
+): { level: 1 | 2 | 3 | 4 | 5 | 6; content: string } | null {
+  let i = 0;
+  while (i < line.length && i < 3 && (line[i] === " " || line[i] === "\t")) i++;
+  let hashes = 0;
+  while (i + hashes < line.length && line[i + hashes] === "#") hashes++;
+  if (hashes < 1 || hashes > 6) return null;
+  const afterHashes = i + hashes;
+  if (afterHashes < line.length && line[afterHashes] !== " " && line[afterHashes] !== "\t") {
+    return null;
+  }
+  let end = line.length;
+  while (end > afterHashes && (line[end - 1] === " " || line[end - 1] === "\t")) end--;
+  while (end > afterHashes && line[end - 1] === "#") end--;
+  while (end > afterHashes && (line[end - 1] === " " || line[end - 1] === "\t")) end--;
+  return {
+    level: hashes as 1 | 2 | 3 | 4 | 5 | 6,
+    content: line.slice(afterHashes, end).trim(),
+  };
+}
+
+function isFenceCloseLine(line: string, fenceChar: string, fenceLen: number): boolean {
+  let i = 0;
+  while (i < line.length && i < 3 && (line[i] === " " || line[i] === "\t")) i++;
+  let count = 0;
+  while (i < line.length && line[i] === fenceChar) {
+    count++;
+    i++;
+  }
+  if (count < fenceLen) return false;
+  while (i < line.length) {
+    if (line[i] !== " " && line[i] !== "\t") return false;
+    i++;
+  }
+  return true;
+}
 
 export function isSafeUrl(raw: string): boolean {
   const trimmed = raw.trim();
@@ -110,7 +161,16 @@ function splitTableRow(line: string): string[] {
 }
 
 function isTableDelimiterLine(line: string): boolean {
-  return TABLE_SEP_RE.test(line) || TABLE_SEP_SINGLE_RE.test(line);
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) return false;
+  const hasLead = trimmed.startsWith("|");
+  const hasTrail = trimmed.endsWith("|");
+  const inner = trimmed.slice(hasLead ? 1 : 0, hasTrail ? -1 : trimmed.length);
+  const cells = inner.split("|").map((c) => c.trim());
+  if (cells.length === 1) {
+    return hasLead && hasTrail && TABLE_CELL_SEP_RE.test(cells[0]!);
+  }
+  return cells.length >= 2 && cells.every((c) => TABLE_CELL_SEP_RE.test(c));
 }
 
 function parseTableAlignments(line: string): TableAlign[] {
@@ -140,8 +200,8 @@ function isBlockStarter(lines: string[], idx: number): boolean {
   const line = lines[idx]!;
   if (line.trim() === "") return true;
   if (FENCE_OPEN_RE.test(line)) return true;
-  if (HEADING_RE.test(line)) return true;
-  if (HR_RE.test(line)) return true;
+  if (parseAtxHeading(line) !== null) return true;
+  if (isHorizontalRule(line)) return true;
   if (BLOCKQUOTE_RE.test(line)) return true;
   if (UL_ITEM_RE.test(line) || OL_ITEM_RE.test(line)) return true;
   if (isTableStart(lines, idx)) return true;
@@ -191,12 +251,11 @@ function parseLines(lines: string[]): MdBlock[] {
       const fenceChar = marker[0]!;
       const fenceLen = marker.length;
       const lang = (fenceOpen[2] ?? "").trim();
-      const closeRe = new RegExp(`^\\s{0,3}${fenceChar}{${fenceLen},}[ \\t]*$`);
       const codeLines: string[] = [];
       i++;
       let closed = false;
       while (i < lines.length) {
-        if (closeRe.test(lines[i]!)) {
+        if (isFenceCloseLine(lines[i]!, fenceChar, fenceLen)) {
           closed = true;
           i++;
           break;
@@ -214,21 +273,19 @@ function parseLines(lines: string[]): MdBlock[] {
     }
 
     // ATX Heading
-    const heading = HEADING_RE.exec(line);
+    const heading = parseAtxHeading(line);
     if (heading) {
-      const level = heading[1]!.length as 1 | 2 | 3 | 4 | 5 | 6;
-      const content = (heading[2] ?? "").trim();
       blocks.push({
         type: "heading",
-        level,
-        children: parseInline(content),
+        level: heading.level,
+        children: parseInline(heading.content),
       });
       i++;
       continue;
     }
 
     // Horizontal rule
-    if (HR_RE.test(line)) {
+    if (isHorizontalRule(line)) {
       blocks.push({ type: "hr" });
       i++;
       continue;
@@ -269,7 +326,7 @@ function parseLines(lines: string[]): MdBlock[] {
       while (i < lines.length) {
         const rowLine = lines[i]!;
         if (rowLine.trim() === "" || !rowLine.includes("|")) break;
-        if (FENCE_OPEN_RE.test(rowLine) || HEADING_RE.test(rowLine)) break;
+        if (FENCE_OPEN_RE.test(rowLine) || parseAtxHeading(rowLine) !== null) break;
         const rawCells = splitTableRow(rowLine);
         const normalizedRow: MdInline[][] = [];
         for (let c = 0; c < colCount; c++) {
@@ -333,16 +390,16 @@ function parseLines(lines: string[]): MdBlock[] {
         const inlineLines: string[] = [firstText];
         let inNestedBlock = false;
         let inSubFence = false;
-        let subFenceCloseRe: RegExp | null = null;
+        let subFenceSpec: { char: string; len: number } | null = null;
 
         while (i < lines.length) {
           const next = lines[i]!;
           if (inSubFence) {
             const stripped = stripIndent(next, baseIndent + 2);
             subLines.push(stripped);
-            if (subFenceCloseRe && subFenceCloseRe.test(stripped)) {
+            if (subFenceSpec && isFenceCloseLine(stripped, subFenceSpec.char, subFenceSpec.len)) {
               inSubFence = false;
-              subFenceCloseRe = null;
+              subFenceSpec = null;
             }
             i++;
             continue;
@@ -383,14 +440,14 @@ function parseLines(lines: string[]): MdBlock[] {
               UL_ITEM_RE.test(stripped) ||
               OL_ITEM_RE.test(stripped) ||
               BLOCKQUOTE_RE.test(stripped) ||
-              HEADING_RE.test(stripped)
+              parseAtxHeading(stripped) !== null
             ) {
               inNestedBlock = true;
               subLines.push(stripped);
               if (fenceInItem) {
                 const mk = fenceInItem[1]!;
                 inSubFence = true;
-                subFenceCloseRe = new RegExp(`^\\s{0,3}${mk[0]}{${mk.length},}[ \\t]*$`);
+                subFenceSpec = { char: mk[0]!, len: mk.length };
               }
             } else {
               inlineLines.push(next.trim());

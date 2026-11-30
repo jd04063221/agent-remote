@@ -62,7 +62,16 @@ describe("Live E2E: Hub + Worktree + Go remote-node + real agy acp over WSS", ()
         ],
         { stdio: "ignore" },
       );
-      await new Promise((r) => setTimeout(r, 350));
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        try {
+          const r = await fetch(`http://127.0.0.1:${nodePort}/healthz`);
+          if (r.ok) break;
+        } catch {
+          // retry until ready
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
     }
 
     hub = new AgentRemoteHub({

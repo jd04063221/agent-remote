@@ -10,7 +10,12 @@
 - **本地 Hub 全链路鉴权与 CSRF / DNS Rebinding 防护**：
   - Hub 每次启动自动生成 256-bit 随机令牌（支持 `AGENT_REMOTE_HUB_TOKEN` 覆盖），所有 `/api/*` 与 `/ws` 必须通过 `Authorization: Bearer` 或 `HttpOnly; SameSite=Strict` Cookie 鉴权；`GET /?token=<token>` 自动换取 Cookie 并 302 跳转至 `/`，`POST /api/auth/session` 支持解锁页手动登录。
   - 移除 `Access-Control-Allow-Origin: *`，拒绝预检 `OPTIONS`，严格校验 `Host`、`Origin` 以及写请求 `Content-Type: application/json`（阻断 `text/plain` 跨站 CSRF 与 DNS Rebinding）；WebSocket `/ws` 改为显式 `noServer` 升级校验并挂载 `error` 监听。
-  - `ar ui` 打印带令牌的直达 URL 并在非回环绑定时输出安全警告；Electron 桌面端自动加载认证 URL，Web 端在未认证时展示 Hub API Token 解锁界面；SQLite 数据目录与库文件在 POSIX 上强制收紧至 `0700` / `0600`。
+  - `ar ui` 打印带令牌的直达 URL 并在非回环绑定时输出安全警告；Electron 桌面端自动加载认证 URL、限制新窗口仅放行 `http(s)` 外链并禁止主窗口跳转至非本地 Hub 域名，Web 端在未认证时展示 Hub API Token 解锁界面；SQLite 数据目录与库文件在 POSIX 上强制收紧至 `0700` / `0600`。
+  - 修复 Hub 静态资源服务（`webDistDir`）潜在目录穿越与符号链接逃逸问题：强制 `realpathSync` 目录边界校验、拒绝非法编码与空字节并添加 `X-Content-Type-Options: nosniff`。
+- **CodeQL 安全与代码质量加固**：
+  - 全面消除 `apps/web` Markdown 解析、`packages/tool-plane` 策略引擎、`packages/protocol` / `transport` / `drivers` 及 `scripts/extract-release-notes.mjs` 中的多项多项式级 ReDoS 正则回溯隐患，并修复 `worktree.ts` 分支名参数/路径边界与 `hub.ts` 冗余条件分支。
+  - Go 远端节点补充 `snap` 目录名安全校验、`materializeFiles` `filepath.Rel` 二次边界验证、`probe` 路径控制字符拦截、`mcpbridge` 响应头白名单与 `nosniff`，并限制 HTTP 响应体读取上限与避免在 HTTP 鉴权错误中反射不可信请求头。
+  - GitHub Actions CI 补充顶层最小权限 `permissions: contents: read`，Release 与 CI 工作流中所有 `${{ ... }}` 表达式全部迁移至 `env:` 环境变量并校验 Release Tag 格式以消除工作流脚本注入风险。
 - **Go 远端节点（`agent-remote-node`）防跨源、会话归属隔离与防重放加固**：
   - `CheckOrigin` 不再恒为 `true`：默认拒绝带浏览器 `Origin` 头的跨站 WebSocket 连接（仅放行原生客户端或 `--allowed-origins` 白名单）。
   - 为每个远端会话记录创建者身份 `owner`，`session_stdin`、`session_kill`、`session_resume` 与 `mcp_rpc_res` 均强制校验会话归属。

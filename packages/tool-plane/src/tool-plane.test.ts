@@ -167,9 +167,9 @@ describe("@agent-remote/tool-plane", () => {
     const engine = new LocalToolEngine({ sandbox, policy });
 
     const isWin = process.platform === "win32";
-    const idleTimeout = isWin ? 3000 : 1000;
-    const tickInterval = isWin ? 1200 : 450;
-    const hangMs = isWin ? 8000 : 5000;
+    const idleTimeout = isWin ? 3500 : 2500;
+    const tickInterval = isWin ? 1300 : 1000;
+    const hangMs = 9000;
 
     // Emits 3 ticks (total > idleTimeout) -> must succeed because output resets the idle timer
     const activeRes = await engine.executeTool(

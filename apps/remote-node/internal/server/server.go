@@ -721,13 +721,18 @@ func buildMcpReplacer(bridge *mcpbridge.Bridge) *strings.Replacer {
 func materializeFiles(baseDir string, files map[string]string, replacer *strings.Replacer) error {
 	cleanBase := filepath.Clean(baseDir)
 	for rel, content := range files {
+		if strings.ContainsRune(rel, '\x00') {
+			return fmt.Errorf("disallowed ephemeral file path")
+		}
 		cleanRel := filepath.Clean(rel)
-		if filepath.IsAbs(cleanRel) || strings.HasPrefix(cleanRel, "..") {
-			return fmt.Errorf("disallowed ephemeral file path: %q", rel)
+		if filepath.IsAbs(cleanRel) || cleanRel == "." || strings.HasPrefix(cleanRel, "..") {
+			return fmt.Errorf("disallowed ephemeral file path")
 		}
 		target := filepath.Join(cleanBase, cleanRel)
-		if !strings.HasPrefix(target, cleanBase+string(os.PathSeparator)) {
-			return fmt.Errorf("ephemeral file escapes sandbox: %q", rel)
+		relCheck, relErr := filepath.Rel(cleanBase, target)
+		if relErr != nil || relCheck == "." || strings.HasPrefix(relCheck, "..") ||
+			!strings.HasPrefix(target, cleanBase+string(os.PathSeparator)) {
+			return fmt.Errorf("ephemeral file escapes sandbox")
 		}
 		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 			return err
@@ -767,6 +772,19 @@ func sendErr(conn *activeConn, ch int, id, code, msg string) {
 
 var knownSnapPackageByBinary = map[string]string{
 	"agy": "antigravity-cli",
+}
+
+func isSafeSnapPkgName(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // isSnapBinary detects whether a resolved executable path belongs to an Ubuntu Snap package
@@ -824,10 +842,19 @@ func resolveWorkBaseDir(configuredBase, resolvedCmd, agent string) (string, erro
 	if agent == "antigravity" {
 		snapCandidates = append(snapCandidates, "antigravity-cli")
 	}
-	snapCandidates = append(snapCandidates, baseName)
+	if isSafeSnapPkgName(baseName) {
+		snapCandidates = append(snapCandidates, baseName)
+	}
 
+	snapRoot := filepath.Join(home, "snap")
 	for _, pkg := range snapCandidates {
-		commonDir := filepath.Join(home, "snap", pkg, "common")
+		if !isSafeSnapPkgName(pkg) {
+			continue
+		}
+		commonDir := filepath.Join(snapRoot, pkg, "common")
+		if relCheck, relErr := filepath.Rel(snapRoot, commonDir); relErr != nil || strings.HasPrefix(relCheck, "..") {
+			continue
+		}
 		if info, err := os.Stat(commonDir); err == nil && info.IsDir() {
 			dir := filepath.Join(commonDir, "ar-sessions")
 			if err := os.MkdirAll(dir, 0o700); err == nil {

@@ -75,7 +75,7 @@ function extractChangelogSection(changelogText, tag) {
   const bare = tag.replace(/^v/, "");
   const escapedBare = bare.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const headerRe = new RegExp(
-    `^##\\s+\\[?v?${escapedBare}\\]?(?:\\s+-\\s+.*)?\\s*$`,
+    `^##[ \\t]+\\[?v?${escapedBare}\\]?(?:[ \\t]+-[^\\r\\n]*|[ \\t]*)$`,
     "m",
   );
   const match = headerRe.exec(changelogText);

@@ -115,7 +115,15 @@ describe("@agent-remote/transport TailnetDirectClient resilience", () => {
       const chunks: string[] = [];
       ch.on("stdout", (d: string) => chunks.push(d));
 
-      await new Promise((r) => setTimeout(r, 80));
+      const waitForText = async (expected: string, timeoutMs = 5000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (chunks.join("") === expected) return;
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      };
+
+      await waitForText("hello");
       expect(chunks.join("")).toBe("hello");
 
       // Take server offline long enough for multiple reconnect retries to fail, then bring it back
@@ -133,7 +141,7 @@ describe("@agent-remote/transport TailnetDirectClient resilience", () => {
 
       await startMockNode(port);
       await reconnected;
-      await new Promise((r) => setTimeout(r, 100));
+      await waitForText("hello-world");
 
       expect(client.isConnected()).toBe(true);
       expect(connections).toBeGreaterThanOrEqual(2);

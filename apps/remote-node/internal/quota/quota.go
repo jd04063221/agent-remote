@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -99,7 +100,7 @@ func queryDeepSeekBalance(ctx context.Context, apiKey string) (protocol.QuotaWin
 			TotalBalance string `json:"total_balance"`
 		} `json:"balance_infos"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || len(body.BalanceInfos) == 0 {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil || len(body.BalanceInfos) == 0 {
 		return protocol.QuotaWindow{}, false
 	}
 	info := body.BalanceInfos[0]
@@ -132,7 +133,7 @@ func queryOpenRouterCredits(ctx context.Context, apiKey string) (protocol.QuotaW
 			TotalUsage   float64 `json:"total_usage"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
 		return protocol.QuotaWindow{}, false
 	}
 	rem := body.Data.TotalCredits - body.Data.TotalUsage
