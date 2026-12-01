@@ -28,7 +28,9 @@ describe("@agent-remote/tool-plane", () => {
     expect(() => sandbox.resolvePath(".git/hooks/pre-commit", "write")).toThrow(
       SandboxViolationError,
     );
-    expect(sandbox.resolvePath("hello.ts", "read")).toBe(path.join(fs.realpathSync(tmpRoot), "hello.ts"));
+    expect(sandbox.resolvePath("hello.ts", "read")).toBe(
+      path.join(fs.realpathSync.native(tmpRoot), "hello.ts"),
+    );
   });
 
   it("enforces PolicyEngine deny > ask > allow and destructive command blocks", () => {
@@ -81,8 +83,10 @@ describe("@agent-remote/tool-plane", () => {
       const sandbox = new WorkspaceSandbox({ workspaceRoot: tmpRoot });
       expect(() => sandbox.resolvePath(outsideFile, "read")).toThrow(SandboxViolationError);
       sandbox.setAllowOutsideWorkspace(true);
-      expect(sandbox.resolvePath(outsideFile, "read")).toBe(fs.realpathSync(outsideFile));
-      expect(sandbox.resolvePath(outsideFile, "write")).toBe(fs.realpathSync(outsideFile));
+      // The sandbox canonicalizes through the OS resolver (needed to defeat Windows 8.3
+      // short names), so expectations must use the same native resolution.
+      expect(sandbox.resolvePath(outsideFile, "read")).toBe(fs.realpathSync.native(outsideFile));
+      expect(sandbox.resolvePath(outsideFile, "write")).toBe(fs.realpathSync.native(outsideFile));
       sandbox.setAllowOutsideWorkspace(false);
       expect(() => sandbox.resolvePath(outsideFile, "read")).toThrow(SandboxViolationError);
 
@@ -92,7 +96,9 @@ describe("@agent-remote/tool-plane", () => {
         readOnly: true,
         allowOutsideWorkspace: true,
       });
-      expect(roUnrestricted.resolvePath(outsideFile, "read")).toBe(fs.realpathSync(outsideFile));
+      expect(roUnrestricted.resolvePath(outsideFile, "read")).toBe(
+        fs.realpathSync.native(outsideFile),
+      );
       expect(() => roUnrestricted.resolvePath(outsideFile, "write")).toThrow(SandboxViolationError);
     } finally {
       fs.rmSync(outsideDir, { recursive: true, force: true });
