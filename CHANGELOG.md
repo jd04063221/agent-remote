@@ -4,13 +4,19 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.1.5-e] - 2026-12-01
 
 ### 安全修复（Security）
 - **清零 GitHub Code Scanning 告警（`js/shell-command-constructed-from-input` ×4、`js/shell-command-injection-from-environment`、`js/redos`）**：
   - `LocalProcessChannel` 不再保留 `cmd.exe /c` 兜底，任何情况下都不经 shell 拼接命令行。Windows 上 npm/pnpm `.cmd` shim 解析到真实目标（Node 包 → `node <script>`；原生包 → 其打包的 `.exe`，新增支持）。
   - **行为变更**：既不是 npm/pnpm shim 的 `.cmd` / `.bat` 包装脚本会被明确拒绝（必须经 `cmd.exe` 重新解析参数，无法保证安全），报错提示改指向真实 `.exe` 或 Node 入口脚本；拒绝时不再遗留 `ar-local-sess-*` 临时目录。
   - ReDoS 回归测试中的灾难性正则改为运行时组装，不再作为静态正则字面量被扫描为仓库自身缺陷（测试仍用它验证 `grep` 预算终止）。
+
+### 配置与文档（Config & Docs）
+- 新增 `AGENTS.md`，记录发布顺序：只推送 `main`，待该提交上的 `CI` 与 `CodeQL` 全部成功且无 open 告警，再打 tag 发布。
+
+### 测试与 CI（Tests & CI）
+- `tool-plane` 沙箱路径测试改用与实现一致的 `fs.realpathSync.native` 做比较，修复 Windows CI 上 8.3 短路径（`RUNNER~1` 与 `runneradmin`）导致的 2 个用例失败。
 
 ## [0.1.5-d] - 2026-12-01
 
@@ -243,6 +249,7 @@
 - **多形态前端与共享 SQLite 历史**：提供 Web / Electron 三栏工作台（含分屏对比、审批卡片、Subagent 蓝图编辑）、交互式终端 `ar chat` / `ar threads`、标准 ACP 桥接 `ar acp`、无头执行 `ar exec` 与 `--ephemeral` 远端无痕模式。
 - **零安装 SSH 兜底与配置管理**：支持 SSH / Tailscale SSH 免装节点接入、TOML 配置文件初始化（`ar init`）以及 GitHub Actions CI 与多平台 Release 自动发版流水线。
 
+[0.1.5-e]: https://github.com/jd04063221/agent-remote/compare/v0.1.5-d...v0.1.5-e
 [0.1.5-d]: https://github.com/jd04063221/agent-remote/compare/v0.1.5-c...v0.1.5-d
 [0.1.5-c]: https://github.com/jd04063221/agent-remote/compare/v0.1.5-b...v0.1.5-c
 [0.1.5-b]: https://github.com/jd04063221/agent-remote/compare/v0.1.5a...v0.1.5-b

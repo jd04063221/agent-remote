@@ -185,7 +185,7 @@ sudo systemctl daemon-reload && sudo systemctl restart agent-remote-node
 ### 6.1 远端主机本机自检
 
 ```bash
-# 1. 回环健康检查（预期输出 {"ok":true,"version":"0.1.5-d"}）
+# 1. 回环健康检查（预期输出 {"ok":true,"version":"0.1.5-e"}）
 curl -s http://127.0.0.1:19420/healthz && echo
 
 # 2. 经 Tailscale Serve 代理的 HTTPS 健康检查

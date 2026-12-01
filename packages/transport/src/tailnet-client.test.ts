@@ -18,7 +18,7 @@ describe("@agent-remote/transport TailnetDirectClient resilience", () => {
           JSON.stringify({
             ch: 0,
             type: "hello_ack",
-            payload: { nodeVersion: "0.1.5-d", hostname: "mock-node", os: "linux", arch: "x64" },
+            payload: { nodeVersion: "0.1.5-e", hostname: "mock-node", os: "linux", arch: "x64" },
           }),
         );
         ws.on("message", (raw) => {

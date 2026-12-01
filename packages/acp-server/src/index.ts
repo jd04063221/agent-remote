@@ -232,7 +232,7 @@ export async function runAcpStdioBridge(options: AcpStdioBridgeOptions): Promise
   };
 
   const agentVersion =
-    options.version?.trim() || process.env.AGENT_REMOTE_VERSION?.trim() || "0.1.5-d";
+    options.version?.trim() || process.env.AGENT_REMOTE_VERSION?.trim() || "0.1.5-e";
 
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on("line", async (line) => {
