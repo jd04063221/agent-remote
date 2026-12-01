@@ -49,13 +49,19 @@ export class LocalProcessChannel extends EventEmitter implements RemoteSessionCh
       applyLocalEphemeralIsolation(options.agent, this.workdir, launchArgs, launchEnv);
     }
 
-    const direct = resolveLocalDirectSpawn(options.command, launchArgs, launchEnv);
+    let direct: LocalSpawnPlan;
+    try {
+      direct = resolveLocalDirectSpawn(options.command, launchArgs, launchEnv);
+    } catch (err) {
+      // A refused wrapper must not leave an empty ar-local-sess-* directory behind.
+      this.cleanupWorkdir();
+      throw err;
+    }
     this.proc = spawn(direct.bin, direct.args, {
       cwd: this.workdir,
       env: direct.env,
       shell: false,
       windowsHide: true,
-      windowsVerbatimArguments: direct.windowsVerbatimArguments ?? false,
       stdio: ["pipe", "pipe", "pipe"],
     });
 
@@ -136,8 +142,6 @@ export interface LocalSpawnPlan {
   bin: string;
   args: string[];
   env: Record<string, string | undefined>;
-  /** When true the caller MUST pass `windowsVerbatimArguments: true` so `args` reach cmd.exe unmodified. */
-  windowsVerbatimArguments?: boolean;
 }
 
 /**
@@ -159,29 +163,14 @@ function nodeRuntimePlan(
 }
 
 /**
- * Quotes one argument for a `cmd.exe /c` command line invoking a batch file.
- * Inside double quotes cmd.exe treats `&`, `|`, `<`, `>`, `(`, `)` literally, and `^` is NOT an
- * escape character, so quoting is the only reliable neutralizer. `%` (environment expansion) and
- * raw newlines cannot be neutralized inside quotes at all and are therefore rejected outright.
- */
-export function quoteWindowsCmdArgument(arg: string): string {
-  if (/[%\r\n\u0000]/.test(arg)) {
-    throw new Error(
-      `Refusing to pass argument containing %, newline, or NUL to a Windows .cmd/.bat wrapper: ${JSON.stringify(
-        arg.slice(0, 80),
-      )}. Point the profile at the real executable (.exe) or a Node entry script instead.`,
-    );
-  }
-  return `"${arg.replaceAll('"', '""')}"`;
-}
-
-/**
- * Resolves a local CLI command so it ALWAYS spawns with `shell: false`, preventing Windows
- * `cmd.exe` metacharacter/argument injection (e.g. `--model "sonnet&calc"`).
+ * Resolves a local CLI command so it ALWAYS spawns with `shell: false` and no shell interpreter in
+ * between, which rules out Windows `cmd.exe` metacharacter/argument injection (a model name such
+ * as `sonnet&calc`): arguments reach the program as a plain argv, never as a command line.
  * - `.js`/`.cjs`/`.mjs` scripts execute via the current Node runtime directly on all platforms.
- * - On Windows, npm/pnpm `.cmd` shims are parsed to invoke `node <script.js>` directly without `cmd.exe`.
- * - Other `.cmd`/`.bat` wrappers run through `cmd.exe /d /s /c` with an explicitly quoted verbatim
- *   command line, rejecting arguments that cmd.exe quoting cannot neutralize.
+ * - On Windows, npm/pnpm `.cmd` shims are parsed to the real target: `node <script.js>` for Node
+ *   packages, or the packaged `.exe` for native ones.
+ * - Any other `.cmd`/`.bat` wrapper cannot run without cmd.exe, so it is refused with a message
+ *   telling the user to point the profile at the real executable instead.
  */
 export function resolveLocalDirectSpawn(
   command: string,
@@ -216,19 +205,20 @@ export function resolveLocalDirectSpawn(
     };
   }
   if (targetLower.endsWith(".cmd") || targetLower.endsWith(".bat")) {
-    const jsEntry = extractNodeScriptFromWinCmdShim(target);
-    if (jsEntry) {
-      return nodeRuntimePlan(jsEntry, args, env);
+    const shim = parseWindowsCmdShim(target);
+    if (shim?.kind === "node") {
+      return nodeRuntimePlan(shim.path, args, env);
     }
-    // cmd.exe /s strips exactly the outer quote pair and passes the rest through unparsed,
-    // so every token stays inside its own quotes and metacharacters never reach the parser.
-    const commandLine = `"${[target, ...args].map(quoteWindowsCmdArgument).join(" ")}"`;
-    return {
-      bin: "cmd.exe",
-      args: ["/d", "/s", "/c", commandLine],
-      env,
-      windowsVerbatimArguments: true,
-    };
+    if (shim?.kind === "exe") {
+      return { bin: shim.path, args, env };
+    }
+    // Running an arbitrary batch file needs cmd.exe, whose parser re-interprets every argument
+    // (`&`, `|`, `%VAR%`, `!`...). Quoting cannot make that fully safe, so refuse instead.
+    throw new Error(
+      `Cannot run "${target}": it is a Windows .cmd/.bat wrapper that is not an npm/pnpm shim, ` +
+        `and running it would require cmd.exe to re-parse the agent arguments. ` +
+        `Point the profile's binary at the real .exe, or at the Node entry script (.js/.cjs/.mjs).`,
+    );
   }
 
   return { bin: target, args, env };
@@ -261,15 +251,34 @@ function findWindowsExecutable(
   return undefined;
 }
 
-function extractNodeScriptFromWinCmdShim(cmdPath: string): string | undefined {
+/** What a standard npm/pnpm/yarn `.cmd` shim launches once its wrapper boilerplate is stripped. */
+interface WinShimTarget {
+  kind: "node" | "exe";
+  path: string;
+}
+
+function parseWindowsCmdShim(cmdPath: string): WinShimTarget | undefined {
   try {
     const content = fs.readFileSync(cmdPath, "utf8");
     const dir = path.dirname(cmdPath);
-    // Match standard npm/pnpm/yarn shims like `"%dp0%\node_modules\...\cli.js"` or `"%~dp0\..."`
-    const m = /"%~?dp0%?[\\/]([^"\r\n]+?\.(?:c|m)?js)"/i.exec(content);
-    if (!m?.[1]) return undefined;
-    const scriptPath = path.resolve(dir, m[1].replaceAll("\\", path.sep));
-    return fs.existsSync(scriptPath) ? scriptPath : undefined;
+    const resolveEntry = (relative: string): string | undefined => {
+      const entry = path.resolve(dir, relative.replaceAll("\\", path.sep));
+      return fs.existsSync(entry) ? entry : undefined;
+    };
+    // Node packages: `"%dp0%\node_modules\...\cli.js"` or `"%~dp0\..\cli.js"`
+    const nodeMatch = /"%~?dp0%?[\\/]([^"\r\n]+?\.(?:c|m)?js)"/i.exec(content);
+    if (nodeMatch?.[1]) {
+      const script = resolveEntry(nodeMatch[1]);
+      return script ? { kind: "node", path: script } : undefined;
+    }
+    // Native packages: the shim runs the packaged binary and forwards `%*`. Requiring `%*` keeps
+    // the `IF EXIST "%dp0%\node.exe"` probe of Node shims from being mistaken for the target.
+    const exeMatch = /"%~?dp0%?[\\/]([^"\r\n]+?\.exe)"\s+%\*/i.exec(content);
+    if (exeMatch?.[1]) {
+      const exe = resolveEntry(exeMatch[1]);
+      return exe ? { kind: "exe", path: exe } : undefined;
+    }
+    return undefined;
   } catch {
     return undefined;
   }

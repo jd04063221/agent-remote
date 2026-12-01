@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { quoteWindowsCmdArgument, resolveLocalDirectSpawn } from "./local-channel.js";
+import { LocalProcessChannel, resolveLocalDirectSpawn } from "./local-channel.js";
 import { buildSshRemoteWrapperCommand, MotdSentinelFilter, validateSshTarget } from "./ssh-channel.js";
 
 describe("@agent-remote/transport SSH MOTD sentinel & wrapper", () => {
@@ -85,35 +85,89 @@ describe("@agent-remote/transport SSH MOTD sentinel & wrapper", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
-  it("never hands cmd.exe an interpolatable command line for non-Node .cmd wrappers", () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ar-winbat-"));
+  it("resolves npm shims of native packages straight to the packaged .exe, with a plain argv", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ar-winexe-"));
     try {
-      const batPath = path.join(tmpDir, "fakeagent.cmd");
-      fs.writeFileSync(batPath, "@echo off\r\necho ARGS:%*\r\n", "utf8");
-
-      const plan = resolveLocalDirectSpawn(
-        batPath,
-        ["--model", "sonnet&echo.pwned>C:\\tmp\\INJ.txt"],
-        {},
-        "win32",
+      const exeTarget = path.join(tmpDir, "node_modules", "demo", "bin", "demo.exe");
+      fs.mkdirSync(path.dirname(exeTarget), { recursive: true });
+      fs.writeFileSync(exeTarget, "", "utf8");
+      const shimPath = path.join(tmpDir, "demo.cmd");
+      // The `IF EXIST ... node.exe` probe present in npm shims must not be mistaken for the target.
+      fs.writeFileSync(
+        shimPath,
+        [
+          "@ECHO off",
+          "SETLOCAL",
+          'IF EXIST "%dp0%\\node.exe" (SET "_prog=%dp0%\\node.exe") ELSE (SET "_prog=node")',
+          '"%dp0%\\node_modules\\demo\\bin\\demo.exe"   %*',
+          "",
+        ].join("\r\n"),
+        "utf8",
       );
-      expect(plan.bin).toBe("cmd.exe");
-      expect(plan.windowsVerbatimArguments).toBe(true);
-      expect(plan.args.slice(0, 3)).toEqual(["/d", "/s", "/c"]);
-      // Every token stays inside its own quote pair, so `&` can never reach cmd's parser.
-      const commandLine = plan.args[3]!;
-      expect(commandLine.startsWith('""')).toBe(true);
-      expect(commandLine).toContain('"--model"');
-      expect(commandLine).toContain('"sonnet&echo.pwned>C:\\tmp\\INJ.txt"');
 
-      // `%` and newlines cannot be neutralized inside cmd quotes, so they are refused outright.
-      expect(() => quoteWindowsCmdArgument("%PATH%")).toThrow(/%, newline, or NUL/);
-      expect(() => quoteWindowsCmdArgument("a\nb")).toThrow(/%, newline, or NUL/);
-      expect(quoteWindowsCmdArgument('say "hi"')).toBe('"say ""hi"""');
+      const hostile = ["--model", "sonnet&echo.pwned>C:\\tmp\\INJ.txt", "%PATH%", "a\nb"];
+      const plan = resolveLocalDirectSpawn(shimPath, hostile, {}, "win32");
+      expect(plan.bin).toBe(exeTarget);
+      // No command line is ever assembled for a shell to re-parse: arguments stay untouched.
+      expect(plan.args).toEqual(hostile);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("refuses non-npm .cmd/.bat wrappers instead of routing arguments through cmd.exe", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ar-winbat-"));
+    try {
+      const batPath = path.join(tmpDir, "fakeagent.cmd");
+      fs.writeFileSync(batPath, "@echo off\r\necho ARGS:%*\r\n", "utf8");
+      expect(() =>
+        resolveLocalDirectSpawn(batPath, ["--model", "sonnet&echo.pwned"], {}, "win32"),
+      ).toThrow(/re-parse the agent arguments/);
+      // A native-package shim whose target is missing on disk is refused as well.
+      const dangling = path.join(tmpDir, "dangling.cmd");
+      fs.writeFileSync(dangling, '"%dp0%\\node_modules\\gone\\gone.exe" %*\r\n', "utf8");
+      expect(() => resolveLocalDirectSpawn(dangling, [], {}, "win32")).toThrow(
+        /re-parse the agent arguments/,
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== "win32")(
+    "never runs the payload nor leaks the session workdir when a wrapper is refused (Windows)",
+    () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ar-winrefuse-"));
+      // Point os.tmpdir() at a private directory so concurrent test processes cannot add
+      // `ar-local-sess-*` entries while we count them.
+      const sandboxTmp = path.join(tmpDir, "tmp");
+      fs.mkdirSync(sandboxTmp);
+      const saved = { TEMP: process.env.TEMP, TMP: process.env.TMP };
+      process.env.TEMP = sandboxTmp;
+      process.env.TMP = sandboxTmp;
+      try {
+        const batPath = path.join(tmpDir, "fakeagent.cmd");
+        const marker = path.join(tmpDir, "INJ.txt");
+        fs.writeFileSync(batPath, "@echo off\r\necho ARGS:%*\r\n", "utf8");
+        expect(
+          () =>
+            new LocalProcessChannel({
+              sessionId: "refused",
+              command: batPath,
+              args: ["--model", `sonnet&echo.pwned>${marker}`],
+            }),
+        ).toThrow(/re-parse the agent arguments/);
+        expect(fs.readdirSync(sandboxTmp)).toEqual([]);
+        expect(fs.existsSync(marker)).toBe(false);
+      } finally {
+        for (const [key, value] of Object.entries(saved)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("runs Node entry scripts through the Electron runtime in ELECTRON_RUN_AS_NODE mode", () => {
     const original = process.versions.electron;

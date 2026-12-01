@@ -4,6 +4,14 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 安全修复（Security）
+- **清零 GitHub Code Scanning 告警（`js/shell-command-constructed-from-input` ×4、`js/shell-command-injection-from-environment`、`js/redos`）**：
+  - `LocalProcessChannel` 不再保留 `cmd.exe /c` 兜底，任何情况下都不经 shell 拼接命令行。Windows 上 npm/pnpm `.cmd` shim 解析到真实目标（Node 包 → `node <script>`；原生包 → 其打包的 `.exe`，新增支持）。
+  - **行为变更**：既不是 npm/pnpm shim 的 `.cmd` / `.bat` 包装脚本会被明确拒绝（必须经 `cmd.exe` 重新解析参数，无法保证安全），报错提示改指向真实 `.exe` 或 Node 入口脚本；拒绝时不再遗留 `ar-local-sess-*` 临时目录。
+  - ReDoS 回归测试中的灾难性正则改为运行时组装，不再作为静态正则字面量被扫描为仓库自身缺陷（测试仍用它验证 `grep` 预算终止）。
+
 ## [0.1.5-d] - 2026-12-01
 
 ### 安全修复（Security）

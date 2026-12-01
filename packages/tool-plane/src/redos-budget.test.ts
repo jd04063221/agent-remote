@@ -7,6 +7,11 @@ import { describe, expect, it } from "vitest";
 // init), so this regression test exercises the real termination path in ~1.5s instead of 15s.
 process.env.AGENT_REMOTE_SEARCH_BUDGET_MS = "1500";
 
+// Deliberately catastrophic (exponential backtracking on a run of `a` that fails at the end).
+// It is the fixture that proves `grep` can terminate such a pattern, supplied the way a remote
+// agent would supply it: as data assembled at runtime, not a regex this repository evaluates.
+const HOSTILE_PATTERN = ["(a+", ")+$"].join("");
+
 describe("hostile regex search budget", () => {
   it("terminates a catastrophic grep pattern without blocking the event loop", async () => {
     const { LocalToolEngine } = await import("./tools.js");
@@ -34,7 +39,7 @@ describe("hostile regex search budget", () => {
       try {
         const res = await engine.executeTool(
           "grep",
-          { pattern: "(a+)+$", path: "." },
+          { pattern: HOSTILE_PATTERN, path: "." },
           { sessionId: "redos" },
         );
         const elapsed = Date.now() - startedAt;

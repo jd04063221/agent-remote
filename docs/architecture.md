@@ -537,7 +537,7 @@ deny  = ["write(.git/**)", "read(.env)", "command(sudo *)"]
   - **CLI (`apps/cli`)**：Node `readline` 交互式终端与子命令入口（`ui` / `hub` / `acp` / `chat` / `threads` / `exec` / `doctor` / `models` / `quota` / `node deploy-script`，主命令 `agent-remote`，短别名 `ar`）。
 - **本地工具与传输层 (`packages/*`)**：
   - `tool-plane`：异步 `fs.promises` 文件/搜索工具（`read_file`/`write_file`/`edit_file` 含 TOCTOU 哈希校验与 CRLF 适配/`delete_file`/`list_dir`/`glob`/`grep` 遵守 `read` deny 规则/`run_command` 含 `StringDecoder` UTF-8 防乱码与 PGID/进程树清理）、`WorkspaceSandbox`（大小写不敏感 `.git` 保护）、`PolicyEngine`、本地 stdio MCP 联邦代理。
-  - `transport`：Tailnet Direct WSS（指数退避重连 + 心跳 + `seq` 去重 + Ed25519 签名）、Zero-Install SSH（`--` 防参数注入 + stdin 传输 bootstrap 防 `ps` 泄露 Token）、LocalProcessChannel（全平台 `shell: false` 防 Windows `cmd.exe` 参数注入）。
+  - `transport`：Tailnet Direct WSS（指数退避重连 + 心跳 + `seq` 去重 + Ed25519 签名）、Zero-Install SSH（`--` 防参数注入 + stdin 传输 bootstrap 防 `ps` 泄露 Token）、LocalProcessChannel（全平台 `shell: false` 且不经任何 shell：Windows 上 npm/pnpm `.cmd` shim 解析到真实目标，非 shim 的 `.cmd` / `.bat` 包装脚本会被拒绝，从根上防 `cmd.exe` 参数注入）。
 - **远端轻量节点 (`apps/remote-node`)：Go 单二进制（`go 1.26+`）**
   - 支持 `tailscale-serve`、`tailscaled-whois`、`pubkey`（Ed25519）与 `token` 鉴权模式，编译为 6 平台单文件零依赖二进制，支持 WSS 多路复用、异步控制面探测、会话归属隔离、事件环断点续传与失联会话自动回收。
 
