@@ -27,9 +27,13 @@ const (
 )
 
 type Config struct {
-	Mode               Mode
-	AllowedUsers       map[string]struct{}
-	DevToken           string
+	Mode         Mode
+	AllowedUsers map[string]struct{}
+	DevToken     string
+	// ExpectedHosts, when non-empty, is the set of Host header values this node answers to.
+	// Ed25519 signatures are bound to the Host they were produced for, so enforcing the set
+	// here is what stops a signature captured for one node from being relayed to another.
+	ExpectedHosts      map[string]struct{}
 	AuthorizedKeys     string
 	AuthorizedKeysFile string
 	TailscaledSock     string
@@ -39,6 +43,9 @@ type Config struct {
 type Identity struct {
 	UserLogin string
 	NodeName  string
+	// KeyID is a stable per-credential identifier (Ed25519 key fingerprint in pubkey mode).
+	// Session ownership uses it so two keys sharing a comment never share sessions.
+	KeyID string
 }
 
 type Authenticator struct {
@@ -118,7 +125,7 @@ func (a *Authenticator) verifyTailscaleServe(r *http.Request) (Identity, error) 
 			return Identity{}, fmt.Errorf("tailscale-serve secondary token check failed: %w", err)
 		}
 	}
-	return Identity{UserLogin: user}, nil
+	return Identity{UserLogin: user, KeyID: "tailscale-user:" + user}, nil
 }
 
 func (a *Authenticator) verifyTailscaledWhoIs(r *http.Request) (Identity, error) {
@@ -175,6 +182,7 @@ func (a *Authenticator) verifyTailscaledWhoIs(r *http.Request) (Identity, error)
 	return Identity{
 		UserLogin: user,
 		NodeName:  parsed.Node.ComputedName,
+		KeyID:     "tailscale-user:" + user,
 	}, nil
 }
 
@@ -191,7 +199,26 @@ func (a *Authenticator) verifyDevToken(r *http.Request) (Identity, error) {
 	if subtle.ConstantTimeCompare([]byte(got), []byte(a.cfg.DevToken)) != 1 {
 		return Identity{}, errors.New("invalid Bearer token")
 	}
-	return Identity{UserLogin: "dev-local"}, nil
+	return Identity{UserLogin: "dev-local", KeyID: "token"}, nil
+}
+
+// checkExpectedHost enforces the configured Host allowlist. Without it the signed Host value is
+// attacker-chosen and the binding carries no weight.
+func (a *Authenticator) checkExpectedHost(r *http.Request) error {
+	if len(a.cfg.ExpectedHosts) == 0 {
+		return nil
+	}
+	host := strings.ToLower(strings.TrimSpace(r.Host))
+	if _, ok := a.cfg.ExpectedHosts[host]; ok {
+		return nil
+	}
+	// Also accept a bare hostname match when the request carried an explicit port.
+	if idx := strings.LastIndexByte(host, ':'); idx > 0 && !strings.HasSuffix(host, "]") {
+		if _, ok := a.cfg.ExpectedHosts[host[:idx]]; ok {
+			return nil
+		}
+	}
+	return errors.New("request Host is not in this node's expected host list")
 }
 
 func (a *Authenticator) checkAllowedUser(user string) error {

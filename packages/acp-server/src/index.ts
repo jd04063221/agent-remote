@@ -164,7 +164,12 @@ export const ACP_PERMISSION_MODES: ReadonlyArray<{
   { id: "default", name: "Ask (Workspace)", description: "Workspace read allowed; edits, deletes, and commands ask" },
   { id: "accept-edits", name: "Accept Edits", description: "Workspace edits auto-allowed; deletes and commands ask" },
   { id: "auto", name: "Workspace Safe Auto", description: "Workspace edits and read-only inspection commands auto-allowed" },
-  { id: "workspace-full", name: "Workspace Full Access", description: "Full read/write/delete/shell/MCP inside workspace sandbox" },
+  {
+    id: "workspace-full",
+    name: "Workspace Full Access",
+    description:
+      "File tools confined to the workspace; shell commands run unsandboxed on the host with destructive-command guards only",
+  },
   { id: "full-access", name: "Full Access (Unrestricted)", description: "Unrestricted local paths, shell commands, and MCP" },
 ];
 
@@ -227,7 +232,7 @@ export async function runAcpStdioBridge(options: AcpStdioBridgeOptions): Promise
   };
 
   const agentVersion =
-    options.version?.trim() || process.env.AGENT_REMOTE_VERSION?.trim() || "0.1.5-c";
+    options.version?.trim() || process.env.AGENT_REMOTE_VERSION?.trim() || "0.1.5-d";
 
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on("line", async (line) => {

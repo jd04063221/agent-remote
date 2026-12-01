@@ -19,6 +19,19 @@ export class SandboxViolationError extends Error {
 }
 
 /**
+ * Resolves a path through the OS resolver so Windows 8.3 short names (`GIT~1`), case variants,
+ * and symlinks all collapse to one canonical long form. `fs.realpathSync` alone keeps short
+ * names intact on Windows, which would let `GIT~1/hooks/pre-commit` slip past `.git` protection.
+ */
+function canonicalRealpath(target: string): string {
+  try {
+    return fs.realpathSync.native(target);
+  } catch {
+    return fs.realpathSync(target);
+  }
+}
+
+/**
  * Enforces filesystem containment to a thread's assigned workspace / git worktree unless
  * `allowOutsideWorkspace` is explicitly enabled (Full Access mode).
  * Resolves symlinks on the nearest existing ancestor to prevent symlink traversal escapes.
@@ -30,13 +43,13 @@ export class WorkspaceSandbox {
   private allowOutsideWorkspace: boolean;
 
   constructor(options: SandboxOptions) {
-    this.root = fs.realpathSync(path.resolve(options.workspaceRoot));
+    this.root = canonicalRealpath(path.resolve(options.workspaceRoot));
     this.readOnly = Boolean(options.readOnly);
     this.allowOutsideWorkspace = Boolean(options.allowOutsideWorkspace);
     const extras = (options.additionalDirs ?? [])
       .map((d) => path.resolve(d))
       .filter((d) => fs.existsSync(d))
-      .map((d) => fs.realpathSync(d));
+      .map((d) => canonicalRealpath(d));
     this.allowedRoots = [this.root, ...extras];
   }
 
@@ -112,7 +125,7 @@ function resolveRealpathWithMissingTail(target: string): string {
 
   while (true) {
     if (fs.existsSync(cursor)) {
-      const realBase = fs.realpathSync(cursor);
+      const realBase = canonicalRealpath(cursor);
       return missingSegments.length > 0
         ? path.join(realBase, ...missingSegments.reverse())
         : realBase;

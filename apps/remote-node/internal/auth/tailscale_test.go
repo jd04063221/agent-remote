@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
@@ -64,6 +65,9 @@ func TestTailscaleServeAuthAntiSpoofAndACL(t *testing.T) {
 }
 
 func TestTailscaledWhoIsOverUnixSocket(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("tailscaled-whois authenticates over a Unix socket, which this node rejects on Windows by design")
+	}
 	sockPath := filepath.Join(t.TempDir(), "tailscaled.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
@@ -198,5 +202,72 @@ func TestPubKeyAuthSigningReplayAndHotReload(t *testing.T) {
 	tokReq.Header.Set("Authorization", "Bearer ar_sk_secret123")
 	if _, err := tokAuth.VerifyRequest(tokReq); err != nil {
 		t.Fatalf("expected token mode alias to succeed: %v", err)
+	}
+}
+func TestPubKeyExpectedHostsAndPerKeyIdentity(t *testing.T) {
+	pub1, priv1, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key 1: %v", err)
+	}
+	pub2, priv2, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key 2: %v", err)
+	}
+
+	// Both keys deliberately carry the SAME human-readable comment.
+	line1 := "ssh-ed25519 " + base64.StdEncoding.EncodeToString(buildSSHEd25519Blob(pub1)) + " shared-label"
+	line2 := "ssh-ed25519 " + base64.StdEncoding.EncodeToString(buildSSHEd25519Blob(pub2)) + " shared-label"
+	keysFile := filepath.Join(t.TempDir(), "authorized_keys")
+	if err := os.WriteFile(keysFile, []byte(line1+"\n"+line2+"\n"), 0o600); err != nil {
+		t.Fatalf("write authorized_keys: %v", err)
+	}
+
+	now := time.Unix(1_795_000_000, 0)
+	a := New(Config{
+		Mode:               ModePubKey,
+		AuthorizedKeysFile: keysFile,
+		ExpectedHosts:      map[string]struct{}{"node-a.example.ts.net": {}},
+		NowFunc:            func() time.Time { return now },
+	})
+
+	// 1. A signature produced for this node's declared Host is accepted.
+	okReq := makeSignedPubKeyRequest(t, pub1, priv1, "node-a.example.ts.net", "/v1/ws", now.Unix(), "aaaa0000aaaa0000aaaa0000aaaa0000")
+	ident1, err := a.VerifyRequest(okReq)
+	if err != nil {
+		t.Fatalf("expected expected-host request to succeed: %v", err)
+	}
+	if ident1.UserLogin != "shared-label" {
+		t.Fatalf("unexpected user login: %+v", ident1)
+	}
+
+	// 2. A perfectly valid signature minted for ANOTHER node is refused here, which is the point
+	//    of binding Host: without the allowlist the node has no ground truth to compare against.
+	relayed := makeSignedPubKeyRequest(t, pub1, priv1, "node-b.example.ts.net", "/v1/ws", now.Unix(), "bbbb1111bbbb1111bbbb1111bbbb1111")
+	if _, err := a.VerifyRequest(relayed); err == nil {
+		t.Fatal("expected a signature bound to another host to be rejected")
+	}
+
+	// 3. Two keys sharing a comment must still be distinct identities for session ownership.
+	ident2Req := makeSignedPubKeyRequest(t, pub2, priv2, "node-a.example.ts.net", "/v1/ws", now.Unix(), "cccc2222cccc2222cccc2222cccc2222")
+	ident2, err := a.VerifyRequest(ident2Req)
+	if err != nil {
+		t.Fatalf("expected second key to authenticate: %v", err)
+	}
+	if ident1.KeyID == "" || ident2.KeyID == "" {
+		t.Fatalf("expected per-key identities, got %q and %q", ident1.KeyID, ident2.KeyID)
+	}
+	if ident1.KeyID == ident2.KeyID {
+		t.Fatalf("two distinct keys shared KeyID %q; sessions would leak across keys", ident1.KeyID)
+	}
+
+	// 4. With no ExpectedHosts configured the node keeps accepting any Host (documented default).
+	open := New(Config{
+		Mode:               ModePubKey,
+		AuthorizedKeysFile: keysFile,
+		NowFunc:            func() time.Time { return now },
+	})
+	anyHost := makeSignedPubKeyRequest(t, pub1, priv1, "whatever.example", "/v1/ws", now.Unix(), "dddd3333dddd3333dddd3333dddd3333")
+	if _, err := open.VerifyRequest(anyHost); err != nil {
+		t.Fatalf("expected unrestricted default to accept any host: %v", err)
 	}
 }

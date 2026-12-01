@@ -157,7 +157,6 @@ ar init
 ```toml
 [hub]
 bind = "127.0.0.1:3775"
-expose_over_tailscale = false
 default_profile = "us-agy"
 # 可选：自定义本地 SQLite 历史库路径（默认 ~/.config/agent-remote/hub.sqlite）
 # db_path = "/path/to/hub.sqlite"
@@ -176,6 +175,8 @@ max_concurrent_sessions = 8
 name = "JP Zero-Install SSH"
 transport = "tailscale-ssh"
 ssh_target = "dev@jp-node"
+# 可选：追加传给 ssh 客户端的参数（仅 tailscale-ssh / openssh 生效）
+# ssh_args = ["-i", "~/.ssh/id_ed25519", "-p", "2222"]
 
 # ---- Agent Profile（同一台主机可配多个不同 Agent！）----
 [profiles.us-agy]

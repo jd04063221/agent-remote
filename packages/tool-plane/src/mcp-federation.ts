@@ -186,32 +186,64 @@ export class StdioMcpClient {
   }
 }
 
+export interface MountLocalMcpResult {
+  clients: StdioMcpClient[];
+  /** One entry per server that could not be mounted; the others stay usable. */
+  failures: Array<{ name: string; error: string }>;
+}
+
 /**
- * Mounts one or more local stdio MCP servers into a LocalToolEngine so remote agents
- * can invoke local intranet/database/OAuth MCP tools securely through the local Policy Gate.
+ * Mounts local stdio MCP servers into a LocalToolEngine so remote agents can invoke local
+ * intranet/database/OAuth MCP tools through the local Policy Gate.
+ *
+ * Each server is mounted independently: a server that fails to start is closed immediately
+ * (no leaked child process) and reported, while every healthy server stays mounted.
  */
+export async function mountLocalMcpServersDetailed(
+  engine: LocalToolEngine,
+  configs: LocalMcpServerConfig[],
+): Promise<MountLocalMcpResult> {
+  const clients: StdioMcpClient[] = [];
+  const failures: Array<{ name: string; error: string }> = [];
+
+  for (const cfg of configs) {
+    let client: StdioMcpClient | undefined;
+    try {
+      client = new StdioMcpClient(cfg);
+      await client.initialize();
+      const tools = await client.listTools();
+      const activeClient = client;
+      for (const tool of tools) {
+        const namespaced = `local_mcp__${cfg.name}__${tool.name}`;
+        engine.registerCustomTool({
+          action: "mcp",
+          definition: {
+            name: namespaced,
+            description: `[Local MCP: ${cfg.name}] ${tool.description}`,
+            inputSchema: tool.inputSchema,
+          },
+          execute: async (args) => activeClient.callTool(tool.name, args),
+        });
+      }
+      clients.push(client);
+    } catch (err) {
+      try {
+        client?.close();
+      } catch {
+        // ignore close failure on an already-broken client
+      }
+      failures.push({ name: cfg.name, error: (err as Error).message });
+    }
+  }
+
+  return { clients, failures };
+}
+
+/** Backwards-compatible wrapper returning only the successfully mounted clients. */
 export async function mountLocalMcpServers(
   engine: LocalToolEngine,
   configs: LocalMcpServerConfig[],
 ): Promise<StdioMcpClient[]> {
-  const clients: StdioMcpClient[] = [];
-  for (const cfg of configs) {
-    const client = new StdioMcpClient(cfg);
-    await client.initialize();
-    const tools = await client.listTools();
-    for (const tool of tools) {
-      const namespaced = `local_mcp__${cfg.name}__${tool.name}`;
-      engine.registerCustomTool({
-        action: "mcp",
-        definition: {
-          name: namespaced,
-          description: `[Local MCP: ${cfg.name}] ${tool.description}`,
-          inputSchema: tool.inputSchema,
-        },
-        execute: async (args) => client.callTool(tool.name, args),
-      });
-    }
-    clients.push(client);
-  }
+  const { clients } = await mountLocalMcpServersDetailed(engine, configs);
   return clients;
 }

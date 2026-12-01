@@ -1,61 +1,16 @@
 import {
   THINKING_EFFORTS,
-  type AgentKind,
-  type CatalogSnapshot,
   type ModelCatalogEntry,
   type SubagentBlueprint,
-  type TaskOverride,
   type ThinkingEffort,
 } from "@agent-remote/protocol";
 
-export type SplitStrategy =
-  | "inline-control-channel"
-  | "reverse-mcp"
-  | "acp-delegation"
-  | "approval-intercept";
-
-export type CanonicalEvent =
-  | { type: "thought_delta"; sessionId: string; text: string }
-  | { type: "text_delta"; sessionId: string; text: string }
-  | {
-      type: "tool_call_proposed";
-      sessionId: string;
-      callId: string;
-      toolName: string;
-      args: Record<string, unknown>;
-    }
-  | {
-      type: "tool_call_completed";
-      sessionId: string;
-      callId: string;
-      ok: boolean;
-      summary: string;
-    }
-  | {
-      type: "subagent_spawned";
-      parentSessionId: string;
-      childSessionId: string;
-      subagentName: string;
-      hostId: string;
-      profileId: string;
-      model?: string;
-      effort?: ThinkingEffort;
-    }
-  | {
-      type: "usage_delta";
-      sessionId: string;
-      inputTokens: number;
-      outputTokens: number;
-      cachedInputTokens?: number;
-      reasoningTokens?: number;
-      costUsd?: number;
-      exact: boolean;
-    }
-  | {
-      type: "turn_completed";
-      sessionId: string;
-      stopReason: "end_turn" | "cancelled" | "error";
-    };
+/**
+ * Driver abstraction note: the live per-agent abstraction is `UnifiedDriverSession` and
+ * `buildSpawnSpecForAgent` in `apps/hub-server/src/driver-factory.ts`, with the canonical event
+ * shape in `DriverEventPayload`. An unimplemented `AgentDriver` / `CanonicalEvent` pair used to
+ * live here and was removed rather than left as a second, fictional abstraction.
+ */
 
 export interface EffortResolution {
   resolved?: ThinkingEffort;
@@ -229,28 +184,5 @@ export function formatLocalHistoryContext(
 }
 
 export { describeLocalRuntimeEnv } from "@agent-remote/protocol";
-
-export interface AgentProbeReport {
-  agent: AgentKind;
-  installed: boolean;
-  binaryPath?: string;
-  version?: string;
-  authenticated?: boolean;
-  notes?: string[];
-}
-
-export interface AgentDriver {
-  readonly kind: AgentKind;
-  readonly supportedStrategies: readonly SplitStrategy[];
-
-  probe(hostId: string): Promise<AgentProbeReport>;
-  discoverCatalog(hostId: string, profileId: string): Promise<CatalogSnapshot>;
-  prepareLaunchSpec(override: TaskOverride): Promise<{
-    command: string;
-    args: string[];
-    env: Record<string, string>;
-    ephemeralFiles: Record<string, string>;
-  }>;
-}
 
 export * from "./config.js";

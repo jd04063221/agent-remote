@@ -14,6 +14,23 @@ const GO_NODE_BIN = path.resolve(
 );
 
 /**
+ * Integration coverage below needs the compiled Go node (`make go-build`). Without it the
+ * assertions cannot run, so they are reported as SKIPPED rather than silently passing.
+ * Set `AGENT_REMOTE_REQUIRE_GO_E2E=1` (CI) to turn a missing binary into a hard failure.
+ */
+const GO_NODE_AVAILABLE = fs.existsSync(GO_NODE_BIN);
+if (!GO_NODE_AVAILABLE) {
+  if (process.env.AGENT_REMOTE_REQUIRE_GO_E2E === "1") {
+    throw new Error(
+      `AGENT_REMOTE_REQUIRE_GO_E2E=1 but ${GO_NODE_BIN} is missing; run \`make go-build\` first.`,
+    );
+  }
+  console.warn(
+    `[skip] ${GO_NODE_BIN} not built: Go remote-node integration assertions are skipped (run \`make go-build\`).`,
+  );
+}
+
+/**
  * Simulates the exact real-world cross-host flow:
  * 1. Remote Linux Go `agent-remote-node` runs `agy` (`antigravity`) over Tailnet WSS + Go MCP-over-WSS bridge.
  *    - Remote `agy` reads a local project file (`README.md`) via MCP-over-WSS `read_file`.
@@ -237,7 +254,7 @@ describe("Cross-host end-to-end simulation: Remote Tailnet agy -> Local OpenCode
     const remoteAgyBin = path.join(tmpDir, "fake-remote-agy.cjs");
     fs.writeFileSync(remoteAgyBin, REMOTE_AGY_SIM, { mode: 0o755 });
 
-    if (fs.existsSync(GO_NODE_BIN)) {
+    if (GO_NODE_AVAILABLE) {
       nodeProc = spawn(
         GO_NODE_BIN,
         [
@@ -270,16 +287,16 @@ describe("Cross-host end-to-end simulation: Remote Tailnet agy -> Local OpenCode
     });
     const started = await hub.listen(0, "127.0.0.1");
     hubPort = started.port;
-  });
+  }, 120_000);
 
   afterAll(async () => {
-    await hub.close();
+    await hub?.close();
     nodeProc?.kill("SIGTERM");
     if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
-  });
+  }, 120_000);
 
-  it("reads local project from remote Tailnet agy, offloads explorer to local OpenCode with live streaming, and re-routes dynamically on Turn 2", async () => {
-    if (!nodeProc) return;
+  it.skipIf(!GO_NODE_AVAILABLE)("reads local project from remote Tailnet agy, offloads explorer to local OpenCode with live streaming, and re-routes dynamically on Turn 2", async () => {
+    if (!nodeProc) throw new Error("Go remote-node did not start");
 
     const remoteAgyBin = path.join(tmpDir, "fake-remote-agy.cjs");
     const localOpencodeBin = path.join(tmpDir, "fake-local-opencode.cjs");

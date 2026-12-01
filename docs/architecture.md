@@ -500,16 +500,14 @@ agent = "kiro"
 remote_bin = "kiro-cli"
 default_effort = "medium"
 
-# ========= 4. 任务级快捷场景模板（一键切换省额度组合）=========
-[task_presets.agy-quota-saver]
-main_profile = "us-agy"
-main_effort = "xhigh"
-quota_saver_mode = true
-[task_presets.agy-quota-saver.subagents]
-explorer    = { profile = "us-opencode", model = "deepseek/deepseek-4.1-flash", effort = "low",    mode = "federated" }
-implementer = { profile = "us-opencode", model = "deepseek/deepseek-4.1-flash", effort = "medium", mode = "federated" }
-architect   = { profile = "us-agy",      effort = "max",                        mode = "federated" }
+# ========= 4. 权限规则（编译为 PolicyEngine 规则，deny > ask > allow）=========
+[permissions]
+default_mode = "default"                # plan | default | accept-edits | auto | workspace-full | full-access
+allow = ["read(**)", "search(**)", "command(git status*)"]
+deny  = ["write(.git/**)", "read(.env)", "command(sudo *)"]
 ```
+
+> 说明：任务级快捷模板（`task_presets`）尚未实现，已从配置模式中移除；省额度组合请直接在 Web 工作台的 Subagent 面板按线程调整。
 
 ---
 
@@ -548,7 +546,7 @@ architect   = { profile = "us-agy",      effort = "max",                        
 ```text
 /root/projects/agent-remote/
 ├── apps/
-│   ├── remote-node/          # [Go] 远端轻节点：tsnet / tailscale serve + WSS 多路复用 + MCP-over-WSS + Event Ring
+│   ├── remote-node/          # [Go] 远端轻节点：tailscale serve / 直连 WSS 多路复用 + MCP-over-WSS + Event Ring
 │   ├── hub-server/           # [TS] 本地控制中枢：WS/HTTP API、SQLite、Worktree 管理、Fleet 路由、模型目录缓存
 │   ├── web/                  # [TS] t3code 风格多 Agent Web 控制窗口（React + Vite + Diff/Subagent 树视图）
 │   ├── desktop/              # [TS] Electron 桌面应用外壳（Phase 3），内嵌拉起 hub-server

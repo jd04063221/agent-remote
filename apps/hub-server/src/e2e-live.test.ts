@@ -23,6 +23,29 @@ const GO_NODE_BIN = path.resolve(
     : "../../remote-node/bin/agent-remote-node",
 );
 
+/**
+ * Integration coverage below needs the compiled Go node (`make go-build`). Without it the
+ * assertions cannot run, so they are reported as SKIPPED rather than silently passing.
+ * Set `AGENT_REMOTE_REQUIRE_GO_E2E=1` (CI) to turn a missing binary into a hard failure.
+ */
+const GO_NODE_AVAILABLE = fs.existsSync(GO_NODE_BIN);
+
+/**
+ * This suite drives the developer's REAL `agy` account and asserts on live model ids, so it
+ * only runs when explicitly requested with AGENT_REMOTE_LIVE_E2E=1.
+ */
+const LIVE_E2E_ENABLED = process.env.AGENT_REMOTE_LIVE_E2E === "1";
+if (!GO_NODE_AVAILABLE) {
+  if (process.env.AGENT_REMOTE_REQUIRE_GO_E2E === "1") {
+    throw new Error(
+      `AGENT_REMOTE_REQUIRE_GO_E2E=1 but ${GO_NODE_BIN} is missing; run \`make go-build\` first.`,
+    );
+  }
+  console.warn(
+    `[skip] ${GO_NODE_BIN} not built: Go remote-node integration assertions are skipped (run \`make go-build\`).`,
+  );
+}
+
 function hasBinary(name: string): boolean {
   try {
     execFileSync("which", [name], { stdio: "ignore" });
@@ -49,7 +72,7 @@ describe("Live E2E: Hub + Worktree + Go remote-node + real agy acp over WSS", ()
     execFileSync("git", ["add", "."], { cwd: tmpRepo, stdio: "ignore" });
     execFileSync("git", ["commit", "-m", "init"], { cwd: tmpRepo, stdio: "ignore" });
 
-    if (fs.existsSync(GO_NODE_BIN)) {
+    if (GO_NODE_AVAILABLE) {
       nodeProc = spawn(
         GO_NODE_BIN,
         [
@@ -80,18 +103,17 @@ describe("Live E2E: Hub + Worktree + Go remote-node + real agy acp over WSS", ()
     });
     const started = await hub.listen(0, "127.0.0.1");
     hubUrl = started.url;
-  });
+  }, 120_000);
 
   afterAll(async () => {
-    await hub.close();
+    await hub?.close();
     nodeProc?.kill("SIGTERM");
     fs.rmSync(tmpRepo, { recursive: true, force: true });
-  });
+  }, 120_000);
 
-  it("creates isolated Git Worktree thread, refreshes live agy models/quota, and runs live agy acp over Go WSS", async () => {
-    if (!nodeProc || !hasBinary("agy")) {
-      return;
-    }
+  // Also needs the real `agy` CLI on PATH; reported as skipped when either prerequisite is absent.
+  it.skipIf(!LIVE_E2E_ENABLED || !GO_NODE_AVAILABLE || !hasBinary("agy"))("creates isolated Git Worktree thread, refreshes live agy models/quota, and runs live agy acp over Go WSS", async () => {
+    if (!nodeProc) throw new Error("Go remote-node did not start");
 
     const authHeaders = {
       "Content-Type": "application/json",

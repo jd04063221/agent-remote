@@ -33,6 +33,8 @@ import type { RemoteSessionChannel } from "@agent-remote/transport";
 export interface DriverEventPayload {
   type: string;
   text?: string;
+  /** Human-readable notice surfaced in the thread feed (e.g. refused model/effort switch). */
+  message?: string;
   toolName?: string;
   status?: string;
   summary?: string;
@@ -274,16 +276,25 @@ export async function attachDriverSession(params: {
     agent: params.agent,
   };
 
+  const reportedSelectionWarnings = new Set<string>();
+
   return {
     agent: params.agent,
     resumedRemote: started.resumed,
     onEvent: (cb) => acp.on("event", cb),
     getRemoteSessionId: () => acp.getRemoteSessionId(),
     prompt: async (text, opts) => {
+      let warnings: string[] = [];
       try {
-        await acp.setModelAndEffort(opts?.model, opts?.effort);
-      } catch {
-        // Some ACP backends lock model/effort at startup
+        warnings = await acp.setModelAndEffort(opts?.model, opts?.effort);
+      } catch (err) {
+        warnings = [`Model/effort selection failed: ${(err as Error).message}`];
+      }
+      // Report a refused selection once per session instead of silently using another model.
+      for (const message of warnings) {
+        if (reportedSelectionWarnings.has(message)) continue;
+        reportedSelectionWarnings.add(message);
+        acp.emit("event", { type: "system_notice", sessionId: params.sessionId, message });
       }
       await acp.prompt(text);
     },

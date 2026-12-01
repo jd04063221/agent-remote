@@ -39,6 +39,17 @@ const DEFAULT_BIN_BY_AGENT: Record<string, string> = {
   "factory-droid": "droid",
 };
 
+/**
+ * Agents whose CLI has a real no-persistence switch. For the others the incognito badge is
+ * marked with `*` and explains that only the remote workdir is throwaway.
+ */
+const FULL_INCOGNITO_AGENTS = new Set(["antigravity", "opencode", "claude", "codex"]);
+
+function partialIncognitoHint(locale: string, agent: string): string {
+  return locale.startsWith("zh")
+    ? `无痕仅部分生效：${agent} CLI 没有禁用历史的开关，远端只隔离临时工作目录，该 CLI 仍可能写入自身会话历史。完整远端无痕支持 antigravity、opencode、claude、codex。`
+    : `Partial incognito: the ${agent} CLI exposes no no-persistence flag, so only the remote workdir is throwaway and the CLI may still write its own history. Full remote incognito: antigravity, opencode, claude, codex.`;
+}
 class ApiError extends Error {
   readonly status: number;
   constructor(message: string, status: number) {
@@ -1025,7 +1036,14 @@ export function App() {
                   <span>{prof?.agent ?? th.profileId}@{th.hostId}</span>
                   <span className="badge">{th.branch}</span>
                   {th.quotaSaverMode && <span className="badge green">QS</span>}
-                  {th.ephemeralRemote && <span className="badge">{t("sidebar.incognito")}</span>}
+                  {th.ephemeralRemote &&
+                    (prof && !FULL_INCOGNITO_AGENTS.has(prof.agent) ? (
+                      <span className="badge" title={partialIncognitoHint(locale, prof.agent)}>
+                        {t("sidebar.incognito")}*
+                      </span>
+                    ) : (
+                      <span className="badge">{t("sidebar.incognito")}</span>
+                    ))}
                 </div>
               </div>
             );
@@ -1330,9 +1348,18 @@ export function App() {
                   </select>
                 )}
                 {activeThread.ephemeralRemote ? (
-                  <span className="badge" title={t("header.incognitoTooltip")}>
-                    {t("header.incognitoBadge")}
-                  </span>
+                  activeProfile && !FULL_INCOGNITO_AGENTS.has(activeProfile.agent) ? (
+                    <span
+                      className="badge"
+                      title={partialIncognitoHint(locale, activeProfile.agent)}
+                    >
+                      {t("header.incognitoBadge")}*
+                    </span>
+                  ) : (
+                    <span className="badge" title={t("header.incognitoTooltip")}>
+                      {t("header.incognitoBadge")}
+                    </span>
+                  )
                 ) : (
                   activeThread.remoteSessionId && (
                     <span

@@ -1,5 +1,6 @@
 export * from "./sandbox.js";
 export * from "./policy.js";
+export * from "./regex-matcher.js";
 export * from "./diff.js";
 export * from "./worktree.js";
 export * from "./tools.js";

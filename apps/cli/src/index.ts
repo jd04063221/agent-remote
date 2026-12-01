@@ -50,7 +50,7 @@ function getCliVersion(): string {
   } catch {
     // fallback below
   }
-  return "0.1.5-c";
+  return "0.1.5-d";
 }
 
 function shellQuotePosix(s: string): string {
@@ -201,6 +201,7 @@ async function main(): Promise<void> {
         model: model ?? prof?.default_model,
         effort: effort ?? prof?.default_effort,
         mode: (getFlag("--mode") as PermissionMode | undefined) ?? cfg.permissions.default_mode,
+        policyRules: compileConfiguredPermissionRules(cfg.permissions),
         cwd: cwd ?? process.cwd(),
         dbPath,
         noSave,
@@ -229,13 +230,6 @@ async function main(): Promise<void> {
       if (!process.env.AGENT_REMOTE_VERSION) {
         process.env.AGENT_REMOTE_VERSION = getCliVersion();
       }
-      process.on("unhandledRejection", (reason) => {
-        console.error("[agent-remote hub] Unhandled rejection:", reason);
-      });
-      process.on("uncaughtException", (err) => {
-        console.error("[agent-remote hub] Uncaught exception:", err);
-      });
-
       const hub = new AgentRemoteHub({ dbPath, webDistDir });
       const info = await hub.listen(port, host);
       console.log(`agent-remote Hub running at ${info.url}`);
@@ -726,6 +720,15 @@ Commands:
 `);
   }
 }
+
+// Last-resort handlers for every `ar` subcommand: an unhandled rejection or uncaught exception
+// must be reported, never take down a Hub or an interactive session silently.
+process.on("unhandledRejection", (reason) => {
+  console.error("[agent-remote] Unhandled rejection:", reason);
+});
+process.on("uncaughtException", (err) => {
+  console.error("[agent-remote] Uncaught exception:", err);
+});
 
 void main().catch((err) => {
   console.error((err as Error).message);

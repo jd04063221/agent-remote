@@ -55,6 +55,7 @@ export class LocalProcessChannel extends EventEmitter implements RemoteSessionCh
       env: direct.env,
       shell: false,
       windowsHide: true,
+      windowsVerbatimArguments: direct.windowsVerbatimArguments ?? false,
       stdio: ["pipe", "pipe", "pipe"],
     });
 
@@ -131,23 +132,66 @@ export class LocalProcessChannel extends EventEmitter implements RemoteSessionCh
   }
 }
 
+export interface LocalSpawnPlan {
+  bin: string;
+  args: string[];
+  env: Record<string, string | undefined>;
+  /** When true the caller MUST pass `windowsVerbatimArguments: true` so `args` reach cmd.exe unmodified. */
+  windowsVerbatimArguments?: boolean;
+}
+
+/**
+ * Builds the spawn plan for running a Node script through the current runtime.
+ * Inside Electron (desktop app) `process.execPath` is the Electron binary, so
+ * `ELECTRON_RUN_AS_NODE=1` is required or the spawn would launch a second app window
+ * instead of the agent CLI.
+ */
+function nodeRuntimePlan(
+  scriptPath: string,
+  args: string[],
+  env: Record<string, string | undefined>,
+): LocalSpawnPlan {
+  const nextEnv = { ...env };
+  if (process.versions.electron) {
+    nextEnv.ELECTRON_RUN_AS_NODE = "1";
+  }
+  return { bin: process.execPath, args: [scriptPath, ...args], env: nextEnv };
+}
+
+/**
+ * Quotes one argument for a `cmd.exe /c` command line invoking a batch file.
+ * Inside double quotes cmd.exe treats `&`, `|`, `<`, `>`, `(`, `)` literally, and `^` is NOT an
+ * escape character, so quoting is the only reliable neutralizer. `%` (environment expansion) and
+ * raw newlines cannot be neutralized inside quotes at all and are therefore rejected outright.
+ */
+export function quoteWindowsCmdArgument(arg: string): string {
+  if (/[%\r\n\u0000]/.test(arg)) {
+    throw new Error(
+      `Refusing to pass argument containing %, newline, or NUL to a Windows .cmd/.bat wrapper: ${JSON.stringify(
+        arg.slice(0, 80),
+      )}. Point the profile at the real executable (.exe) or a Node entry script instead.`,
+    );
+  }
+  return `"${arg.replaceAll('"', '""')}"`;
+}
+
 /**
  * Resolves a local CLI command so it ALWAYS spawns with `shell: false`, preventing Windows
- * `cmd.exe` metacharacter/argument injection (e.g. `--model "sonnet & calc"`).
- * - `.js`/`.cjs`/`.mjs` scripts execute via `process.execPath` (`node`) directly on all platforms.
- * - On Windows, npm/pnpm `.cmd` shims are parsed to invoke `node.exe <script.js>` directly without `cmd.exe`.
- * - For non-Node `.cmd`/`.bat` scripts on Windows, arguments are passed via environment JSON to PowerShell
- *   instead of concatenating an untrusted command line.
+ * `cmd.exe` metacharacter/argument injection (e.g. `--model "sonnet&calc"`).
+ * - `.js`/`.cjs`/`.mjs` scripts execute via the current Node runtime directly on all platforms.
+ * - On Windows, npm/pnpm `.cmd` shims are parsed to invoke `node <script.js>` directly without `cmd.exe`.
+ * - Other `.cmd`/`.bat` wrappers run through `cmd.exe /d /s /c` with an explicitly quoted verbatim
+ *   command line, rejecting arguments that cmd.exe quoting cannot neutralize.
  */
 export function resolveLocalDirectSpawn(
   command: string,
   args: string[],
   env: Record<string, string | undefined>,
   platform: NodeJS.Platform = process.platform,
-): { bin: string; args: string[]; env: Record<string, string | undefined> } {
+): LocalSpawnPlan {
   const lower = command.toLowerCase();
   if (lower.endsWith(".cjs") || lower.endsWith(".js") || lower.endsWith(".mjs")) {
-    return { bin: process.execPath, args: [command, ...args], env };
+    return nodeRuntimePlan(command, args, env);
   }
 
   if (platform !== "win32") {
@@ -162,7 +206,7 @@ export function resolveLocalDirectSpawn(
     return { bin: target, args, env };
   }
   if (targetLower.endsWith(".cjs") || targetLower.endsWith(".js") || targetLower.endsWith(".mjs")) {
-    return { bin: process.execPath, args: [target, ...args], env };
+    return nodeRuntimePlan(target, args, env);
   }
   if (targetLower.endsWith(".ps1")) {
     return {
@@ -174,21 +218,16 @@ export function resolveLocalDirectSpawn(
   if (targetLower.endsWith(".cmd") || targetLower.endsWith(".bat")) {
     const jsEntry = extractNodeScriptFromWinCmdShim(target);
     if (jsEntry) {
-      return { bin: process.execPath, args: [jsEntry, ...args], env };
+      return nodeRuntimePlan(jsEntry, args, env);
     }
-    // Safe fallback for non-Node .cmd/.bat without cmd.exe shell interpolation:
-    // pass binary path and argv strictly through environment variables (never concatenated into a shell string).
-    const psScript =
-      "$argv = ConvertFrom-Json $env:AR_WIN_SPAWN_ARGS; & $env:AR_WIN_SPAWN_BIN @argv; exit $LASTEXITCODE";
-    const encoded = Buffer.from(psScript, "utf16le").toString("base64");
+    // cmd.exe /s strips exactly the outer quote pair and passes the rest through unparsed,
+    // so every token stays inside its own quotes and metacharacters never reach the parser.
+    const commandLine = `"${[target, ...args].map(quoteWindowsCmdArgument).join(" ")}"`;
     return {
-      bin: "powershell.exe",
-      args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-      env: {
-        ...env,
-        AR_WIN_SPAWN_BIN: target,
-        AR_WIN_SPAWN_ARGS: JSON.stringify(args),
-      },
+      bin: "cmd.exe",
+      args: ["/d", "/s", "/c", commandLine],
+      env,
+      windowsVerbatimArguments: true,
     };
   }
 

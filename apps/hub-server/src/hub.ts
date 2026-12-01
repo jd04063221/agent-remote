@@ -8,6 +8,9 @@ import { WebSocketServer, type WebSocket } from "ws";
 
 const execFileAsync = promisify(execFile);
 
+/** How often a Hub refreshes the liveness heartbeat of the threads it is driving. */
+const ACTIVE_THREAD_HEARTBEAT_MS = 20_000;
+
 import {
   buildQuotaSaverGuidance,
   compileConfiguredPermissionRules,
@@ -21,7 +24,9 @@ import { getClaudeFallbackModels } from "@agent-remote/driver-claude";
 import { parseFactoryCustomModelsJson } from "@agent-remote/driver-factory-droid";
 import { parseKiroModelsOutput } from "@agent-remote/driver-kiro";
 import {
+  AGENTS_WITH_REMOTE_INCOGNITO,
   parseAgyModelsOutput,
+  supportsRemoteIncognito,
   type CatalogSnapshot,
   type QuotaSnapshot,
   type SubagentBlueprint,
@@ -38,7 +43,7 @@ import {
   LocalHttpMcpServer,
   LocalToolEngine,
   McpJsonRpcHandler,
-  mountLocalMcpServers,
+  mountLocalMcpServersDetailed,
   PolicyEngine,
   WorkspaceSandbox,
   WorktreeManager,
@@ -73,6 +78,11 @@ import {
   type ThreadRecord,
 } from "./store.js";
 
+interface ProtocolMismatchInfo {
+  nodeVersion?: string;
+  nodeProtocolVersion?: number;
+  clientProtocolVersion?: number;
+}
 class TurnCancelledError extends Error {
   constructor() {
     super("Turn cancelled by user");
@@ -141,7 +151,7 @@ function resolveHubAppVersion(): string {
       // try next candidate
     }
   }
-  return "0.1.5-c";
+  return "0.1.5-d";
 }
 
 export class AgentRemoteHub {
@@ -172,6 +182,9 @@ export class AgentRemoteHub {
   private boundHost = "127.0.0.1";
   private boundPort = 0;
   private closed = false;
+  /** Identifies this Hub process in the shared SQLite file (multi-process ownership). */
+  private readonly instanceId = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+  private activeHeartbeatTimer?: NodeJS.Timeout;
 
   constructor(options: {
     dbPath: string;
@@ -188,8 +201,20 @@ export class AgentRemoteHub {
       crypto.randomBytes(32).toString("hex");
     this.config = loadAgentRemoteConfig({ globalPath: options.configPath });
     this.hydrateFromConfig(this.config);
-    // Crash recovery: reset threads stuck in running/waiting_approval from a crashed previous run
-    this.store.resetStaleActiveThreads();
+    // Crash recovery: reset only threads with no live owning Hub instance, so a second Hub
+    // sharing this SQLite file never cancels turns another running process still drives.
+    this.store.resetStaleActiveThreads(this.instanceId);
+    this.activeHeartbeatTimer = setInterval(() => {
+      if (this.closed) return;
+      const ids = Array.from(this.activeTurns.keys());
+      if (ids.length === 0) return;
+      try {
+        this.store.touchActiveThreads(this.instanceId, ids);
+      } catch {
+        // transient SQLite lock: the next tick refreshes the heartbeat
+      }
+    }, ACTIVE_THREAD_HEARTBEAT_MS);
+    this.activeHeartbeatTimer.unref?.();
   }
 
   private hydrateFromConfig(cfg: AgentRemoteConfig): void {
@@ -345,7 +370,11 @@ export class AgentRemoteHub {
         : {}),
     };
 
-    const waitingThread = this.store.updateThreadStatus(threadId, "waiting_approval");
+    const waitingThread = this.store.updateThreadStatus(
+      threadId,
+      "waiting_approval",
+      this.instanceId,
+    );
     if (waitingThread) {
       this.broadcast({ type: "thread_updated", payload: waitingThread });
     }
@@ -362,7 +391,7 @@ export class AgentRemoteHub {
           if (!hasOtherPending) {
             const activeTurn = this.activeTurns.get(threadId);
             const nextStatus = activeTurn && !activeTurn.cancelled ? "running" : "idle";
-            const updated = this.store.updateThreadStatus(threadId, nextStatus);
+            const updated = this.store.updateThreadStatus(threadId, nextStatus, this.instanceId);
             if (updated) {
               this.broadcast({ type: "thread_updated", payload: updated });
             }
@@ -498,12 +527,14 @@ export class AgentRemoteHub {
     const raw = hostHeader.trim().toLowerCase();
     if (!raw || raw.includes("/") || raw.includes(" ") || raw.includes("@")) return false;
 
-    const portSuffix = `:${this.boundPort}`;
     const hasExplicitPort = raw.startsWith("[")
       ? raw.includes("]:")
       : raw.includes(":");
     const hostWithoutPort = hasExplicitPort ? raw.slice(0, raw.lastIndexOf(":")) : raw;
-    if (hasExplicitPort && !raw.endsWith(portSuffix)) {
+    // The port must identify THIS Hub. An Origin such as `http://localhost` means port 80,
+    // which is a different origin and must not inherit trust from a local-looking hostname.
+    const statedPort = hasExplicitPort ? Number(raw.slice(raw.lastIndexOf(":") + 1)) : 80;
+    if (!Number.isInteger(statedPort) || statedPort !== this.boundPort) {
       return false;
     }
 
@@ -545,18 +576,37 @@ export class AgentRemoteHub {
     }
   }
 
+  /**
+   * Cookies ignore port, so two Hubs on one machine would overwrite each other's session.
+   * Scoping the name by bound port keeps both logged in independently.
+   */
+  private sessionCookieName(): string {
+    return `ar_session_${this.boundPort || "default"}`;
+  }
+
+  private sessionCookieHeader(): string {
+    return `${this.sessionCookieName()}=${encodeURIComponent(this.authToken)}; HttpOnly; SameSite=Strict; Path=/`;
+  }
+
   private extractSessionCookie(req: http.IncomingMessage): string | undefined {
     const cookieHeader = req.headers.cookie;
     if (!cookieHeader) return undefined;
+    const wanted = this.sessionCookieName();
     for (const part of cookieHeader.split(";")) {
       const idx = part.indexOf("=");
       if (idx <= 0) continue;
       const k = part.slice(0, idx).trim();
-      if (k === "ar_session") {
+      if (k === wanted) {
         return decodeURIComponent(part.slice(idx + 1).trim());
       }
     }
     return undefined;
+  }
+
+  /** Strict media-type comparison: `text/plain; x=application/json` must not pass as JSON. */
+  private static isJsonContentType(raw: string | undefined): boolean {
+    const mediaType = (raw ?? "").split(";")[0]?.trim().toLowerCase();
+    return mediaType === "application/json";
   }
 
   private isRequestAuthorized(req: http.IncomingMessage, url: URL): boolean {
@@ -579,6 +629,10 @@ export class AgentRemoteHub {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    if (this.activeHeartbeatTimer) {
+      clearInterval(this.activeHeartbeatTimer);
+      this.activeHeartbeatTimer = undefined;
+    }
 
     for (const [tid, turn] of this.activeTurns.entries()) {
       turn.cancelled = true;
@@ -763,6 +817,13 @@ export class AgentRemoteHub {
       client.on("disconnected", () => {
         this.broadcast({ type: "state_snapshot", payload: this.getFullState() });
       });
+      client.on("protocol_mismatch", (info: ProtocolMismatchInfo) => {
+        this.hostErrors.set(
+          hostId,
+          `Remote node v${info.nodeVersion ?? "?"} speaks wire protocol v${info.nodeProtocolVersion ?? "?"}, but this Hub speaks v${info.clientProtocolVersion ?? "?"}. Update the node binary (or the Hub) before relying on this host.`,
+        );
+        this.broadcast({ type: "state_snapshot", payload: this.getFullState() });
+      });
       this.clients.set(hostId, client);
     }
 
@@ -777,7 +838,10 @@ export class AgentRemoteHub {
       this.broadcast({ type: "state_snapshot", payload: this.getFullState() });
       return probe;
     } catch (err) {
-      if (!client.isConnected()) {
+      // A client that already completed a handshake owns live remote sessions and keeps retrying
+      // with backoff. Disposing it here would strand sessions the node still holds for resume,
+      // so only clients that never reached hello_ack are discarded.
+      if (!client.isConnected() && !client.hasEverConnected()) {
         this.teardownRuntimesForHost(hostId);
         client.close();
         this.clients.delete(hostId);
@@ -1091,6 +1155,23 @@ export class AgentRemoteHub {
 
     this.store.upsertThread(thread);
     this.broadcast({ type: "thread_created", payload: thread });
+
+    // Incognito is only a real guarantee for CLIs exposing a no-persistence switch; say so in the
+    // thread instead of implying every agent leaves no remote trace.
+    const profileForThread = this.store.getProfile(thread.profileId);
+    if (
+      thread.ephemeralRemote &&
+      profileForThread &&
+      !supportsRemoteIncognito(profileForThread.agent)
+    ) {
+      this.appendAndBroadcastEventIfExists(thread.id, "system_notice", {
+        message:
+          `Incognito is partial for ${profileForThread.agent}: the remote session runs in a throwaway ` +
+          `workdir, but this CLI exposes no no-persistence flag, so it may still write its own ` +
+          `conversation history on the remote host. Full remote incognito is available for ` +
+          `${AGENTS_WITH_REMOTE_INCOGNITO.join(", ")}.`,
+      });
+    }
     return thread;
   }
 
@@ -1120,6 +1201,8 @@ export class AgentRemoteHub {
     thread.status = "running";
     thread.updatedAt = new Date().toISOString();
     this.store.upsertThread(thread);
+    // Claim the thread for this Hub instance so another process cannot reset it as stale.
+    this.store.updateThreadStatus(threadId, "running", this.instanceId);
 
     // If a prior turn is somehow still running on this thread, force-stop it cleanly before starting a new turn
     // so two prompts never race on the same ACP process and no stale graceTimer can tear down the new turn.
@@ -1577,10 +1660,21 @@ export class AgentRemoteHub {
       args: m.args,
       env: m.env,
     }));
-    const localMcpClients =
+    // Mount each configured server independently: one broken command must not silently remove
+    // every other local MCP tool from the session.
+    const mounted =
       localMcpConfigs.length > 0
-        ? await mountLocalMcpServers(engine, localMcpConfigs).catch(() => [])
-        : [];
+        ? await mountLocalMcpServersDetailed(engine, localMcpConfigs).catch(() => ({
+            clients: [],
+            failures: localMcpConfigs.map((c) => ({ name: c.name, error: "mount failed" })),
+          }))
+        : { clients: [], failures: [] };
+    const localMcpClients = mounted.clients;
+    for (const failure of mounted.failures) {
+      this.appendAndBroadcastEventIfExists(thread.id, "system_notice", {
+        message: `Local MCP server "${failure.name}" failed to start and is unavailable for this thread: ${failure.error}`,
+      });
+    }
 
     const mcpHandler = new McpJsonRpcHandler(engine);
     const sessionId = `${thread.id}-${crypto.randomBytes(3).toString("hex")}`;
@@ -1721,6 +1815,13 @@ export class AgentRemoteHub {
       turnReceivedExactUsage: false,
       turnEstimatedOutputTokens: 0,
     };
+
+    channel.on("replay_gap", (info: { droppedFrames?: number }) => {
+      const dropped = Number(info?.droppedFrames ?? 0);
+      this.appendAndBroadcastEventIfExists(threadId, "system_notice", {
+        message: `Reconnected to the remote session, but ${dropped} output frame(s) were lost while disconnected (node replay buffer overflowed). Part of the agent's output above is missing.`,
+      });
+    });
 
     driver.onEvent((ev) => {
       if (ev.type === "usage_delta") {
@@ -2212,6 +2313,11 @@ export class AgentRemoteHub {
           sshTarget: host.sshTarget,
           transport: host.transport,
           spawnSpec: spec,
+          // `ssh_args` is a config-file-only option (same trust level as the config itself);
+          // entries with control characters are dropped so they cannot split the argv.
+          sshArgs: (this.config.hosts[host.id]?.ssh_args ?? []).filter(
+            (a) => typeof a === "string" && a !== "" && !/[\0\r\n]/.test(a),
+          ),
           localMcpPort,
           mcpBearerToken: mcpToken,
         });
@@ -2274,7 +2380,7 @@ export class AgentRemoteHub {
       }
       res.writeHead(302, {
         Location: "/",
-        "Set-Cookie": `ar_session=${encodeURIComponent(this.authToken)}; HttpOnly; SameSite=Strict; Path=/`,
+        "Set-Cookie": this.sessionCookieHeader(),
         "Cache-Control": "no-store",
       });
       res.end();
@@ -2283,8 +2389,7 @@ export class AgentRemoteHub {
 
     // Explicit JSON session exchange for browsers opened without `/?token=...`
     if (pathname === "/api/auth/session" && req.method === "POST") {
-      const ct = (req.headers["content-type"] ?? "").toLowerCase();
-      if (!ct.includes("application/json")) {
+      if (!AgentRemoteHub.isJsonContentType(req.headers["content-type"])) {
         return sendJson(res, 415, { error: "Content-Type must be application/json" });
       }
       try {
@@ -2294,7 +2399,7 @@ export class AgentRemoteHub {
         }
         res.writeHead(200, {
           "Content-Type": "application/json",
-          "Set-Cookie": `ar_session=${encodeURIComponent(this.authToken)}; HttpOnly; SameSite=Strict; Path=/`,
+          "Set-Cookie": this.sessionCookieHeader(),
           "Cache-Control": "no-store",
         });
         res.end(JSON.stringify({ ok: true }));
@@ -2311,9 +2416,8 @@ export class AgentRemoteHub {
       // Reject non-JSON mutating requests (defeats text/plain & form-encoded CSRF)
       if (req.method === "POST" || req.method === "PUT" || req.method === "PATCH") {
         const contentLen = Number(req.headers["content-length"] ?? 0);
-        const ct = (req.headers["content-type"] ?? "").toLowerCase();
         const hasBody = contentLen > 0 || Boolean(req.headers["transfer-encoding"]);
-        if (hasBody && !ct.includes("application/json")) {
+        if (hasBody && !AgentRemoteHub.isJsonContentType(req.headers["content-type"])) {
           return sendJson(res, 415, { error: "Content-Type must be application/json" });
         }
       }

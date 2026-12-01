@@ -211,6 +211,9 @@ func (a *Authenticator) loadAuthorizedKeys() ([]AuthorizedKey, error) {
 }
 
 func (a *Authenticator) verifyPubKey(r *http.Request) (Identity, error) {
+	if err := a.checkExpectedHost(r); err != nil {
+		return Identity{}, err
+	}
 	keys, err := a.loadAuthorizedKeys()
 	if err != nil {
 		return Identity{}, err
@@ -290,7 +293,9 @@ func (a *Authenticator) verifyPubKey(r *http.Request) (Identity, error) {
 	if err := a.checkAllowedUser(label); err != nil {
 		return Identity{}, err
 	}
-	return Identity{UserLogin: label}, nil
+	// Ownership keys off the fingerprint, not the human label: two distinct keys may share a
+	// comment, and they must never be able to touch each other's sessions.
+	return Identity{UserLogin: label, KeyID: matched.Fingerprint}, nil
 }
 
 func (a *Authenticator) consumeNonce(nonce string, now time.Time) error {

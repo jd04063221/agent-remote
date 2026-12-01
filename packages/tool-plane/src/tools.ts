@@ -63,6 +63,7 @@ export function resolveLocalShell(
 }
 
 import { createUnifiedDiff } from "./diff.js";
+import { createLineMatcher } from "./regex-matcher.js";
 import {
   type ApprovalCallback,
   type PolicyAction,
@@ -131,6 +132,17 @@ function summarizeToolArgs(toolName: string, args: Record<string, unknown>): str
 }
 
 const MAX_OUTPUT_BYTES = 64 * 1024;
+/**
+ * Wall-clock budget for one `glob` / `grep` call, enforced by terminating the matcher worker.
+ * `AGENT_REMOTE_SEARCH_BUDGET_MS` lets operators and tests shorten it (clamped to 1s..60s).
+ */
+const SEARCH_BUDGET_MS = (() => {
+  const raw = Number(process.env.AGENT_REMOTE_SEARCH_BUDGET_MS ?? 15_000);
+  if (!Number.isFinite(raw)) return 15_000;
+  return Math.max(1_000, Math.min(60_000, Math.floor(raw)));
+})();
+/** Upper bound on paths collected for one `glob` call before reporting truncation. */
+const MAX_GLOB_CANDIDATES = 20_000;
 const DEFAULT_IGNORED_DIRS = new Set([
   ".git",
   "node_modules",
@@ -652,26 +664,48 @@ export class LocalToolEngine {
     const gate = await this.enforcePolicy(ctx.sessionId, "search", "glob", pattern, `Glob ${pattern}`);
     if (gate) return gate;
 
-    const regex = globToRegExp(pattern);
-    const matches: string[] = [];
-    const deadline = Date.now() + 15_000;
+    const deadline = Date.now() + SEARCH_BUDGET_MS;
+    const candidates: string[] = [];
+    let truncated = false;
     await walkFilesAsync(
       this.sandbox.root,
       this.sandbox.root,
       async (rel) => {
-        if (ctx.signal?.aborted || Date.now() > deadline || matches.length >= maxResults) {
+        if (ctx.signal?.aborted || Date.now() > deadline) return false;
+        if (candidates.length >= MAX_GLOB_CANDIDATES) {
+          truncated = true;
           return false;
         }
         if (this.policy.evaluate("read", rel).decision === "deny") {
           return true;
         }
-        if (regex.test(rel)) matches.push(rel);
+        candidates.push(rel);
         return true;
       },
       ctx.signal,
     );
 
-    return { ok: true, content: matches.join("\n") || "(no matches)" };
+    // Glob patterns compile to regexes with many `.*` groups, so match them in the terminable
+    // worker too instead of risking a pathological backtrack on the Hub's event loop.
+    const matcher = await createLineMatcher(globToRegExpSource(pattern));
+    try {
+      const outcome = await matcher.match(
+        candidates,
+        maxResults,
+        Math.max(1, deadline - Date.now()),
+      );
+      const matches = outcome.matched.map((i) => candidates[i]!);
+      const body = matches.join("\n") || "(no matches)";
+      return {
+        ok: true,
+        content:
+          outcome.timedOut || truncated
+            ? `${body}\n...[search budget reached; narrow the glob pattern]`
+            : body,
+      };
+    } finally {
+      matcher.dispose();
+    }
   }
 
   private async grepFiles(
@@ -697,16 +731,19 @@ export class LocalToolEngine {
     );
     if (gate) return gate;
 
-    let re: RegExp;
     try {
-      re = new RegExp(pattern);
+      new RegExp(pattern);
     } catch (err) {
       return { ok: false, content: `Invalid regex "${pattern}": ${(err as Error).message}` };
     }
 
     const hits: string[] = [];
-    const deadline = Date.now() + 15_000;
+    const deadline = Date.now() + SEARCH_BUDGET_MS;
     let timedOut = false;
+
+    // Remote agents choose this pattern, so it is never evaluated on the Hub's event loop:
+    // the worker gets terminated when the budget expires mid-backtrack.
+    const matcher = await createLineMatcher(pattern);
 
     const scanFile = async (fileAbs: string) => {
       if (hits.length >= maxMatches || ctx.signal?.aborted) return;
@@ -734,48 +771,56 @@ export class LocalToolEngine {
       }
       if (buf.subarray(0, 4096).includes(0)) return;
       const lines = buf.toString("utf8").split(/\r?\n/);
-      for (let i = 0; i < lines.length && hits.length < maxMatches; i++) {
-        if ((i & 255) === 0 && Date.now() > deadline) {
-          timedOut = true;
-          return;
-        }
-        const line = lines[i]!;
-        if (re.test(line)) {
-          hits.push(`${rel}:${i + 1}: ${line.slice(0, 300)}`);
-        }
-      }
-    };
-
-    let rootStat: fs.Stats;
-    try {
-      rootStat = await fs.promises.stat(abs);
-    } catch {
-      return { ok: false, content: `Path not found: ${relRoot}` };
-    }
-
-    if (rootStat.isFile()) {
-      const readEval = this.policy.evaluate("read", relRoot);
-      if (readEval.decision === "deny") {
-        return { ok: false, content: `Policy denied (${readEval.reason}).` };
-      }
-      await scanFile(abs);
-    } else {
-      await walkFilesAsync(
-        abs,
-        this.sandbox.root,
-        async (_rel, fullAbs) => {
-          await scanFile(fullAbs);
-          return hits.length < maxMatches && !timedOut && !ctx.signal?.aborted;
-        },
-        ctx.signal,
+      const outcome = await matcher.match(
+        lines,
+        maxMatches - hits.length,
+        Math.max(1, deadline - Date.now()),
       );
-    }
-
-    const body = hits.join("\n") || "(no matches)";
-    return {
-      ok: true,
-      content: timedOut ? `${body}\n...[search time budget reached; narrow path or pattern]` : body,
+      if (outcome.timedOut) {
+        timedOut = true;
+      }
+      for (const i of outcome.matched) {
+        if (hits.length >= maxMatches) break;
+        hits.push(`${rel}:${i + 1}: ${lines[i]!.slice(0, 300)}`);
+      }
     };
+
+    try {
+      let rootStat: fs.Stats;
+      try {
+        rootStat = await fs.promises.stat(abs);
+      } catch {
+        return { ok: false, content: `Path not found: ${relRoot}` };
+      }
+
+      if (rootStat.isFile()) {
+        const readEval = this.policy.evaluate("read", relRoot);
+        if (readEval.decision === "deny") {
+          return { ok: false, content: `Policy denied (${readEval.reason}).` };
+        }
+        await scanFile(abs);
+      } else {
+        await walkFilesAsync(
+          abs,
+          this.sandbox.root,
+          async (_rel, fullAbs) => {
+            await scanFile(fullAbs);
+            return hits.length < maxMatches && !timedOut && !ctx.signal?.aborted;
+          },
+          ctx.signal,
+        );
+      }
+
+      const body = hits.join("\n") || "(no matches)";
+      return {
+        ok: true,
+        content: timedOut
+          ? `${body}\n...[search time budget reached; narrow path or pattern]`
+          : body,
+      };
+    } finally {
+      matcher.dispose();
+    }
   }
 
   private async runCommand(
@@ -945,7 +990,7 @@ async function walkFilesAsync(
   return true;
 }
 
-function globToRegExp(pattern: string): RegExp {
+function globToRegExpSource(pattern: string): string {
   const escaped = pattern
     .replace(/[.+^${}()|[\]\\]/g, "\\$&")
     .replace(/\*\*\//g, "__DOUBLE_STAR_SLASH__")
@@ -954,7 +999,7 @@ function globToRegExp(pattern: string): RegExp {
     .replace(/\?/g, "[^/]")
     .replace(/__DOUBLE_STAR_SLASH__/g, "(?:.*/)?")
     .replace(/__DOUBLE_STAR__/g, ".*");
-  return new RegExp(`^${escaped}$`);
+  return `^${escaped}$`;
 }
 
 function truncateUtf8(text: string, maxBytes: number): { text: string; wasTruncated: boolean } {

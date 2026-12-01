@@ -165,7 +165,13 @@ ExecStart=/usr/local/bin/agent-remote-node --listen 127.0.0.1:19420 --auth-mode 
 
 > **多用户远端主机安全提示**：`tailscale-serve` 模式通过回环 `Tailscale-User-Login` 头识别用户；如果远端机器存在其他不可信本地系统用户，建议在 `~/.config/agent-remote/node.env`（`chmod 600`）中同时设置 `AGENT_REMOTE_TOKEN=...` 作为二因子校验，或直接改用 `--auth-mode pubkey`（Ed25519 公私钥防重放签名）。
 >
-> Go 远端节点同时内置了以下安全与稳定性防线：默认拒绝携带浏览器 `Origin` 头的跨站 WebSocket 连接（仅在显式配置 `--allowed-origins` 时放行）、按认证身份隔离会话 `stdin`/`kill`/`resume` 操作权限，并默认在断线 10 分钟后自动回收失联会话（可通过 `--detached-session-ttl` 调整）。
+> Go 远端节点同时内置了以下安全与稳定性防线：默认拒绝携带浏览器 `Origin` 头的跨站 WebSocket 连接（仅在显式配置 `--allowed-origins` 时放行）、按调用凭据（`pubkey` 模式为 Ed25519 公钥指纹）隔离会话 `stdin`/`kill`/`resume` 操作权限、每 30s 发送 WebSocket Ping 并在 90s 无响应时断开失效连接、默认在断线 10 分钟后自动回收失联会话（可通过 `--detached-session-ttl` 调整），以及丢弃客户端传入的危险环境变量（`LD_PRELOAD`、`NODE_OPTIONS`、`PATH` 等）。
+>
+> **`pubkey` 模式请同时设置 `--expected-hosts`**：Ed25519 签名绑定 `METHOD + HOST + PATH`，但 `Host` 由发起方提供，只有节点显式声明自己对外的 Host 列表后该绑定才可强制执行，否则同一把密钥对另一台节点签出的请求可在有效期内被转发到本节点。
+>
+> ```ini
+> ExecStart=/usr/local/bin/agent-remote-node --listen 0.0.0.0:19420 --auth-mode pubkey --expected-hosts my-node.your-tailnet.ts.net,192.168.1.50:19420
+> ```
 
 修改 unit 文件后重载生效：
 ```bash
@@ -179,7 +185,7 @@ sudo systemctl daemon-reload && sudo systemctl restart agent-remote-node
 ### 6.1 远端主机本机自检
 
 ```bash
-# 1. 回环健康检查（预期输出 {"ok":true,"version":"0.1.5-c"}）
+# 1. 回环健康检查（预期输出 {"ok":true,"version":"0.1.5-d"}）
 curl -s http://127.0.0.1:19420/healthz && echo
 
 # 2. 经 Tailscale Serve 代理的 HTTPS 健康检查

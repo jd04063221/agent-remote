@@ -1,7 +1,7 @@
 import http from "node:http";
 import { describe, expect, it } from "vitest";
 import { WebSocketServer } from "ws";
-import { TailnetDirectClient } from "./tailnet-client.js";
+import { TailnetDirectClient, WIRE_PROTOCOL_VERSION } from "./tailnet-client.js";
 
 describe("@agent-remote/transport TailnetDirectClient resilience", () => {
   it("retries reconnects across multi-second server outage, survives missing-payload frames, and deduplicates seq replays", async () => {
@@ -18,7 +18,7 @@ describe("@agent-remote/transport TailnetDirectClient resilience", () => {
           JSON.stringify({
             ch: 0,
             type: "hello_ack",
-            payload: { nodeVersion: "0.1.5-c", hostname: "mock-node", os: "linux", arch: "x64" },
+            payload: { nodeVersion: "0.1.5-d", hostname: "mock-node", os: "linux", arch: "x64" },
           }),
         );
         ws.on("message", (raw) => {
@@ -60,6 +60,8 @@ describe("@agent-remote/transport TailnetDirectClient resilience", () => {
                   sessionId: frame.payload?.sessionId,
                   channel: 1,
                   workdir: "/tmp/mock",
+                  // Node reports that its event ring overflowed while we were disconnected.
+                  replayDroppedFrames: 7,
                 },
               }),
             );
@@ -114,6 +116,10 @@ describe("@agent-remote/transport TailnetDirectClient resilience", () => {
 
       const chunks: string[] = [];
       ch.on("stdout", (d: string) => chunks.push(d));
+      const replayGaps: number[] = [];
+      ch.on("replay_gap", (info: { droppedFrames?: number }) =>
+        replayGaps.push(Number(info?.droppedFrames ?? 0)),
+      );
 
       const waitForText = async (expected: string, timeoutMs = 5000) => {
         const deadline = Date.now() + timeoutMs;
@@ -146,9 +152,55 @@ describe("@agent-remote/transport TailnetDirectClient resilience", () => {
       expect(client.isConnected()).toBe(true);
       expect(connections).toBeGreaterThanOrEqual(2);
       expect(chunks.join("")).toBe("hello-world");
+      // A replay hole must be reported, never silently swallowed.
+      expect(replayGaps).toEqual([7]);
     } finally {
       client.close();
       await stopMockNode();
     }
   }, 15_000);
+  it("reports a wire protocol mismatch reported by the node handshake", async () => {
+    const server = http.createServer();
+    const wss = new WebSocketServer({ server, path: "/v1/ws" });
+    wss.on("connection", (ws) => {
+      ws.send(
+        JSON.stringify({
+          ch: 0,
+          type: "hello_ack",
+          payload: {
+            nodeVersion: "9.9.9",
+            hostname: "future-node",
+            os: "linux",
+            arch: "x64",
+            protocolVersion: WIRE_PROTOCOL_VERSION + 1,
+          },
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+
+    const client = new TailnetDirectClient({
+      hostId: "mismatch",
+      endpoint: `ws://127.0.0.1:${port}/v1/ws`,
+      autoReconnect: false,
+      heartbeatIntervalMs: 0,
+    });
+    try {
+      const seen = new Promise<Record<string, unknown>>((resolve) => {
+        client.once("protocol_mismatch", (info: Record<string, unknown>) => resolve(info));
+      });
+      await client.connect();
+      const info = await seen;
+      expect(info.nodeProtocolVersion).toBe(WIRE_PROTOCOL_VERSION + 1);
+      expect(info.clientProtocolVersion).toBe(WIRE_PROTOCOL_VERSION);
+      expect(info.nodeVersion).toBe("9.9.9");
+    } finally {
+      client.close();
+      for (const c of wss.clients) c.terminate();
+      wss.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 10_000);
 });

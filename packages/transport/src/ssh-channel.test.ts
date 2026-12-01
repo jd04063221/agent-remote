@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { resolveLocalDirectSpawn } from "./local-channel.js";
+import { quoteWindowsCmdArgument, resolveLocalDirectSpawn } from "./local-channel.js";
 import { buildSshRemoteWrapperCommand, MotdSentinelFilter, validateSshTarget } from "./ssh-channel.js";
 
 describe("@agent-remote/transport SSH MOTD sentinel & wrapper", () => {
@@ -84,5 +84,61 @@ describe("@agent-remote/transport SSH MOTD sentinel & wrapper", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+  it("never hands cmd.exe an interpolatable command line for non-Node .cmd wrappers", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ar-winbat-"));
+    try {
+      const batPath = path.join(tmpDir, "fakeagent.cmd");
+      fs.writeFileSync(batPath, "@echo off\r\necho ARGS:%*\r\n", "utf8");
+
+      const plan = resolveLocalDirectSpawn(
+        batPath,
+        ["--model", "sonnet&echo.pwned>C:\\tmp\\INJ.txt"],
+        {},
+        "win32",
+      );
+      expect(plan.bin).toBe("cmd.exe");
+      expect(plan.windowsVerbatimArguments).toBe(true);
+      expect(plan.args.slice(0, 3)).toEqual(["/d", "/s", "/c"]);
+      // Every token stays inside its own quote pair, so `&` can never reach cmd's parser.
+      const commandLine = plan.args[3]!;
+      expect(commandLine.startsWith('""')).toBe(true);
+      expect(commandLine).toContain('"--model"');
+      expect(commandLine).toContain('"sonnet&echo.pwned>C:\\tmp\\INJ.txt"');
+
+      // `%` and newlines cannot be neutralized inside cmd quotes, so they are refused outright.
+      expect(() => quoteWindowsCmdArgument("%PATH%")).toThrow(/%, newline, or NUL/);
+      expect(() => quoteWindowsCmdArgument("a\nb")).toThrow(/%, newline, or NUL/);
+      expect(quoteWindowsCmdArgument('say "hi"')).toBe('"say ""hi"""');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("runs Node entry scripts through the Electron runtime in ELECTRON_RUN_AS_NODE mode", () => {
+    const original = process.versions.electron;
+    Object.defineProperty(process.versions, "electron", {
+      value: "38.1.0",
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const plan = resolveLocalDirectSpawn("/tmp/agent.cjs", ["acp"], { PATH: "/usr/bin" }, "linux");
+      expect(plan.bin).toBe(process.execPath);
+      // Without this the desktop app would relaunch itself instead of running the agent CLI.
+      expect(plan.env.ELECTRON_RUN_AS_NODE).toBe("1");
+    } finally {
+      if (original === undefined) {
+        delete (process.versions as Record<string, unknown>).electron;
+      } else {
+        Object.defineProperty(process.versions, "electron", {
+          value: original,
+          configurable: true,
+          writable: true,
+        });
+      }
+    }
+    const plain = resolveLocalDirectSpawn("/tmp/agent.cjs", ["acp"], {}, "linux");
+    expect(plain.env.ELECTRON_RUN_AS_NODE).toBeUndefined();
   });
 });

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -26,7 +27,7 @@ import (
 	"github.com/jd04063221/agent-remote/apps/remote-node/internal/ringbuf"
 )
 
-const NodeVersion = "0.1.5-c"
+const NodeVersion = "0.1.5-d"
 
 type Config struct {
 	Auth               *auth.Authenticator
@@ -37,17 +38,36 @@ type Config struct {
 	DetachedSessionTTL time.Duration
 }
 
+const (
+	// A dead TCP peer is invisible without a deadline, so the node pings every client and drops
+	// connections that stop answering, releasing their sessions to the detached-session reaper.
+	wsReadDeadline = 90 * time.Second
+	wsPingInterval = 30 * time.Second
+	wsWriteTimeout = 20 * time.Second
+	wsReadLimit    = 16 << 20
+)
+
 type activeConn struct {
 	ws        *websocket.Conn
 	userLogin string
-	mu        sync.Mutex
-	sem       chan struct{}
+	// ownerKey identifies the credential behind this connection (Ed25519 fingerprint in pubkey
+	// mode) and is what session ownership compares, so keys sharing a comment stay isolated.
+	ownerKey string
+	mu       sync.Mutex
+	sem      chan struct{}
 }
 
 func (c *activeConn) Send(f protocol.Frame) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	_ = c.ws.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
 	return c.ws.WriteJSON(f)
+}
+
+func (c *activeConn) Ping() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(wsWriteTimeout))
 }
 
 type managedSession struct {
@@ -239,9 +259,14 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	ownerKey := ident.KeyID
+	if ownerKey == "" {
+		ownerKey = ident.UserLogin
+	}
 	conn := &activeConn{
 		ws:        ws,
 		userLogin: ident.UserLogin,
+		ownerKey:  ownerKey,
 		sem:       make(chan struct{}, 16),
 	}
 	defer func() {
@@ -251,16 +276,39 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		_ = ws.Close()
 	}()
 
+	ws.SetReadLimit(wsReadLimit)
+	_ = ws.SetReadDeadline(time.Now().Add(wsReadDeadline))
+	ws.SetPongHandler(func(string) error {
+		return ws.SetReadDeadline(time.Now().Add(wsReadDeadline))
+	})
+	pingStop := make(chan struct{})
+	defer close(pingStop)
+	go func() {
+		ticker := time.NewTicker(wsPingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-pingStop:
+				return
+			case <-ticker.C:
+				if err := conn.Ping(); err != nil {
+					return
+				}
+			}
+		}
+	}()
+
 	hostname, _ := os.Hostname()
 	_ = conn.Send(protocol.Frame{
 		Ch:   0,
 		Type: protocol.TypeHelloAck,
 		Payload: protocol.MustMarshalPayload(protocol.HelloAckPayload{
-			NodeVersion: NodeVersion,
-			Hostname:    hostname,
-			OS:          runtime.GOOS,
-			Arch:        runtime.GOARCH,
-			PeerUser:    ident.UserLogin,
+			NodeVersion:     NodeVersion,
+			Hostname:        hostname,
+			OS:              runtime.GOOS,
+			Arch:            runtime.GOARCH,
+			PeerUser:        ident.UserLogin,
+			ProtocolVersion: protocol.WireProtocolVersion,
 		}),
 	})
 
@@ -269,6 +317,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		if err := ws.ReadJSON(&frame); err != nil {
 			return
 		}
+		_ = ws.SetReadDeadline(time.Now().Add(wsReadDeadline))
 		s.dispatch(r.Context(), conn, frame)
 	}
 }
@@ -377,7 +426,7 @@ func (s *Server) dispatch(ctx context.Context, conn *activeConn, frame protocol.
 			sendErr(conn, frame.Ch, frame.ID, "invalid_payload", err.Error())
 			return
 		}
-		sess := s.getByChannelForOwner(frame.Ch, conn.userLogin)
+		sess := s.getByChannelForOwner(frame.Ch, conn.ownerKey)
 		if sess == nil {
 			sendErr(conn, frame.Ch, frame.ID, "session_not_found", "unknown or unauthorized channel")
 			return
@@ -391,12 +440,12 @@ func (s *Server) dispatch(ctx context.Context, conn *activeConn, frame protocol.
 		if err := json.Unmarshal(frame.Payload, &res); err != nil {
 			return
 		}
-		if sess := s.getByChannelForOwner(frame.Ch, conn.userLogin); sess != nil && sess.mcpBridge != nil {
+		if sess := s.getByChannelForOwner(frame.Ch, conn.ownerKey); sess != nil && sess.mcpBridge != nil {
 			sess.mcpBridge.Resolve(res)
 		}
 
 	case protocol.TypeSessionKill:
-		sess := s.getByChannelForOwner(frame.Ch, conn.userLogin)
+		sess := s.getByChannelForOwner(frame.Ch, conn.ownerKey)
 		if sess == nil {
 			sendErr(conn, frame.Ch, frame.ID, "session_not_found", "unknown or unauthorized channel")
 			return
@@ -457,7 +506,7 @@ func (s *Server) handleSpawn(conn *activeConn, reqID string, req protocol.SpawnS
 	sessCtx, cancel := context.WithCancel(context.Background())
 	sess := &managedSession{
 		id:         req.SessionID,
-		owner:      conn.userLogin,
+		owner:      conn.ownerKey,
 		channel:    ch,
 		workdir:    workdir,
 		emptyDir:   emptyDir,
@@ -530,6 +579,10 @@ func (s *Server) handleSpawn(conn *activeConn, reqID string, req protocol.SpawnS
 		env = setEnvVar(env, "AGENT_REMOTE_MCP_TOKEN", sess.mcpBridge.BearerToken())
 	}
 	for k, v := range req.Env {
+		if !isSafeSpawnEnvName(k) {
+			log.Printf("session %s: ignoring disallowed environment variable %q from client", req.SessionID, k)
+			continue
+		}
 		env = setEnvVar(env, k, v)
 	}
 	for k, v := range ephemEnv {
@@ -650,7 +703,7 @@ func (s *Server) handleResume(conn *activeConn, reqID string, req protocol.Sessi
 		sendErr(conn, 0, reqID, "session_not_found", "session not active on this node")
 		return
 	}
-	if sess.owner != "" && conn.userLogin != "" && sess.owner != conn.userLogin {
+	if sess.owner != "" && conn.ownerKey != "" && sess.owner != conn.ownerKey {
 		sendErr(conn, 0, reqID, "forbidden", "session belongs to another identity")
 		return
 	}
@@ -661,6 +714,8 @@ func (s *Server) handleResume(conn *activeConn, reqID string, req protocol.Sessi
 	defer sess.emitMu.Unlock()
 
 	sess.setConn(conn)
+	missed, gapDetected, dropped := sess.ring.ReplayAfterWithGap(req.LastAckSeq)
+
 	ready := protocol.SessionReadyPayload{
 		SessionID: sess.id,
 		Channel:   sess.channel,
@@ -670,6 +725,12 @@ func (s *Server) handleResume(conn *activeConn, reqID string, req protocol.Sessi
 		ready.McpEndpointURL = sess.mcpBridge.EndpointURL()
 		ready.McpBearerToken = sess.mcpBridge.BearerToken()
 	}
+	// Report the gap as structured data on session_ready: a stderr frame would be dropped
+	// silently by the Hub, leaving the user unaware that output was lost.
+	if gapDetected {
+		ready.ReplayDroppedFrames = dropped
+		log.Printf("session %s: replay ring overflowed while disconnected (%d frame(s) dropped)", sess.id, dropped)
+	}
 	_ = conn.Send(protocol.Frame{
 		Ch:      0,
 		ID:      reqID,
@@ -677,16 +738,6 @@ func (s *Server) handleResume(conn *activeConn, reqID string, req protocol.Sessi
 		Payload: protocol.MustMarshalPayload(ready),
 	})
 
-	missed, gapDetected, dropped := sess.ring.ReplayAfterWithGap(req.LastAckSeq)
-	if gapDetected {
-		_ = conn.Send(protocol.Frame{
-			Ch:   sess.channel,
-			Type: protocol.TypeSessionStderr,
-			Payload: protocol.MustMarshalPayload(protocol.StreamChunkPayload{
-				Data: fmt.Sprintf("[agent-remote] warning: replay ring overflowed while disconnected (%d frame(s) dropped)\n", dropped),
-			}),
-		})
-	}
 	for _, f := range missed {
 		_ = conn.Send(f)
 	}
@@ -712,6 +763,49 @@ func (s *Server) removeSession(sess *managedSession) {
 	delete(s.byCh, sess.channel)
 }
 
+// blockedSpawnEnvNames are environment variables a client must never be able to set on a spawned
+// agent CLI: each one can load foreign code or redirect execution inside the target process,
+// which would turn the server-side binary allowlist into a formality.
+var blockedSpawnEnvNames = map[string]struct{}{
+	"LD_PRELOAD":            {},
+	"LD_LIBRARY_PATH":       {},
+	"LD_AUDIT":              {},
+	"DYLD_INSERT_LIBRARIES": {},
+	"DYLD_LIBRARY_PATH":     {},
+	"DYLD_FRAMEWORK_PATH":   {},
+	"NODE_OPTIONS":          {},
+	"BASH_ENV":              {},
+	"ENV":                   {},
+	"PYTHONSTARTUP":         {},
+	"PYTHONPATH":            {},
+	"PERL5OPT":              {},
+	"PERL5LIB":              {},
+	"RUBYOPT":               {},
+	"GIT_SSH_COMMAND":        {},
+	"GIT_EXTERNAL_DIFF":      {},
+	"PATH":                   {},
+	"SHELL":                  {},
+	"IFS":                    {},
+}
+
+func isSafeSpawnEnvName(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || trimmed != name {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !(isAlpha || c == '_' || (isDigit && i > 0)) {
+			return false
+		}
+	}
+	if _, blocked := blockedSpawnEnvNames[strings.ToUpper(name)]; blocked {
+		return false
+	}
+	return true
+}
 func buildMcpReplacer(bridge *mcpbridge.Bridge) *strings.Replacer {
 	if bridge == nil {
 		return strings.NewReplacer()

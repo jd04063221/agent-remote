@@ -36,12 +36,18 @@ const (
 	TypeError         = "error"
 )
 
+// WireProtocolVersion is bumped whenever the mux frame contract changes incompatibly.
+// Hub and node are deployed separately, so each side reports it during the handshake.
+const WireProtocolVersion = 1
+
 type HelloAckPayload struct {
 	NodeVersion string `json:"nodeVersion"`
 	Hostname    string `json:"hostname"`
 	OS          string `json:"os"`
 	Arch        string `json:"arch"`
 	PeerUser    string `json:"peerUser,omitempty"`
+	// ProtocolVersion is absent on nodes older than v0.1.5-d; treat that as version 1.
+	ProtocolVersion int `json:"protocolVersion,omitempty"`
 }
 
 type AgentProbeItem struct {
@@ -111,6 +117,9 @@ type SessionReadyPayload struct {
 	Workdir        string `json:"workdir"`
 	McpEndpointURL string `json:"mcpEndpointUrl,omitempty"`
 	McpBearerToken string `json:"mcpBearerToken,omitempty"`
+	// ReplayDroppedFrames > 0 means the event ring overflowed while the hub was disconnected,
+	// so the replayed stream has a hole the user must be told about.
+	ReplayDroppedFrames uint64 `json:"replayDroppedFrames,omitempty"`
 }
 
 type SessionResumePayload struct {

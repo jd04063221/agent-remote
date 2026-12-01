@@ -4,10 +4,50 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [0.1.5-d] - 2026-12-01
+
+### 安全修复（Security）
+- **修复 Windows 8.3 短名绕过 `.git` 保护（已复现漏洞）**：
+  - `WorkspaceSandbox` 改用 `fs.realpathSync.native` 归一化路径，`GIT~1/hooks/pre-commit`、`.GIT` 大小写变体与符号链接统一解析为真实路径后再做保护区判断，`accept-edits` / `auto` / `workspace-full` 下均无法再写入 git 元数据。
+- **修复桌面端无法启动 npm 安装的 Agent CLI（高优先级回归）**：
+  - Electron 主进程内 `process.execPath` 指向桌面程序自身；运行 `.js` / `.cjs` / npm `.cmd` shim 时自动注入 `ELECTRON_RUN_AS_NODE=1`，避免启动第二个应用实例而不是 CLI。
+- **修复非 npm `.cmd` / `.bat` 参数注入（已复现）**：
+  - 兜底路径从 PowerShell 拼接改为 `cmd.exe /d /s /c` 配合 `windowsVerbatimArguments`，每个参数强制独立引号；`%`、换行与 NUL 无法在引号内中和，直接拒绝并提示改用真实可执行文件或 Node 入口脚本。
+- **`grep` / `glob` 正则移入可终止 Worker 线程（已复现 ReDoS 阻塞）**：
+  - 远端 Agent 提供的正则不再在 Hub 事件循环上求值；超出预算即终止 Worker 并返回 `search time budget reached` 提示，Hub 的其它线程、UI 推送与网络收发保持响应。预算可通过 `AGENT_REMOTE_SEARCH_BUDGET_MS` 调整（1s–60s）。
+- **ACP 权限识别不再信任模型可控的 `title`（已复现绕过）**：
+  - `session/request_permission` 仅信任 `serverName` / `toolName` / `name` 等结构化标识；`title` 只在 Agent 完全未提供结构化身份时按纯工具标识符匹配（含 Shell 元字符的文本一律视为不可信）；`execute` / `edit` / `delete` / `read` / `search` / `fetch` / `move` 等远程内置工具类型直接拒绝。
+- **Hub 校验收紧**：
+  - `Origin` 端口必须与本 Hub 实际绑定端口一致（`http://localhost` 不再被当作同源）；`Content-Type` 改为严格媒体类型解析（`text/plain; x=application/json` 不再放行）；会话 Cookie 按端口命名（`ar_session_<port>`），多个本地 Hub 不再互相顶掉登录。
+- **远端节点 `pubkey` 模式 Host 绑定可强制执行**：
+  - 新增 `--expected-hosts` / `AGENT_REMOTE_EXPECTED_HOSTS`；配置后签发 Host 与节点声明不一致的签名一律拒绝（未配置时启动日志明确提示 Host 绑定无法校验）。会话归属改用 Ed25519 公钥指纹（`KeyID`），不同密钥即使共享同一注释也不共享会话。
+- **远端节点环境变量过滤与会话存活检测**：
+  - 客户端 `spawn_session` 传入的 `LD_PRELOAD`、`DYLD_INSERT_LIBRARIES`、`NODE_OPTIONS`、`BASH_ENV`、`PATH`、`GIT_SSH_COMMAND` 等代码加载/执行劫持类变量一律丢弃；WebSocket 增加 30s Ping、90s 读超时与 16MiB 读上限，失联连接自动断开并交由失联会话回收器处理。
+
+### 可靠性修复（Fixed）
+- **多进程共享 SQLite 的线程归属**：
+  - 线程表新增 `active_instance_id` / `active_heartbeat_at` 与 20s 心跳；Hub 启动时的崩溃复位只回收无存活归属的 `running` / `waiting_approval` 线程，桌面端与 `ar hub` 同时使用同一数据库时不再互相取消正在进行的轮次。
+- **断线续传闭环**：
+  - 已完成握手并持有会话的客户端在单次连接失败后不再被销毁，继续指数退避重连；环形缓冲溢出改由 `session_ready.replayDroppedFrames` 结构化上报，Hub 落为 `system_notice` 提示输出缺口；传输层用 zod 模式校验 `MuxFrame` 与 `session_ready`。
+- **协议版本协商**：`hello_ack` 增加 `protocolVersion`；Hub 与节点版本不一致时在主机错误中给出明确提示。
+- **模型切换失败可见**：`setModelAndEffort` 返回警告并在线程内以 `system_notice` 展示，不再静默沿用旧模型或旧思考档位。
+- **本地 MCP 故障隔离**：单个服务器启动失败只影响自身，其余服务器继续挂载，失败进程即时回收并在线程内提示。
+- **无痕模式如实标注**：`gemini` / `kiro` / `factory-droid` 在 UI 中以 `*` 徽标和线程内提示说明仅临时工作目录隔离；完整远端无痕仍为 `agy` / `opencode` / `claude` / `codex`。
+- **CLI 健壮性**：`ar chat` 加载 `config.toml` 中的权限规则；`ar` 所有子命令补齐 `unhandledRejection` / `uncaughtException` 兜底日志。
+
+### 配置与文档（Config & Docs）
+- 移除未实现的 `expose_over_tailscale`、`task_presets` 配置项（旧配置中的未知键仍被忽略）；`ssh_args` 接入 SSH 通道并写入示例配置。
+- 对齐 `SECURITY.md`、`docs/architecture.md`、`docs/usage.md`、`docs/tailscale-deploy.md`：补充 `--expected-hosts`、环境变量过滤、节点心跳与权限模式实际边界，移除未实现特性表述。
+
+### 测试与 CI（Tests & CI）
+- 新增回归测试：8.3 短名与 `.GIT` 变体、`.cmd` 参数注入、Electron 运行时、ACP 权限识别、`--expected-hosts` / 公钥指纹、环境变量过滤、线程归属与心跳、Hub Origin / Content-Type / Cookie、ReDoS 预算、重放缺口、协议版本。
+- 无 Go 二进制时集成测试改为显式跳过（CI 设置 `AGENT_REMOTE_REQUIRE_GO_E2E=1` 时缺失即失败）；依赖真实 `agy` 账号的全链路 E2E 改为 `AGENT_REMOTE_LIVE_E2E=1` 显式开启。
+- 修复 Windows 上两个 Go 测试：`tailscaled-whois` Unix socket 用例在 Windows 显式跳过；无痕隔离用例同步设置 `USERPROFILE` 以真正断言。
+
 ## [0.1.5-c] - 2026-11-30
 
 ### 安全加固（Security）
-- **Go 远端节点服务端可执行文件白名单（彻底消除远端命令注入与路径注入）**：
+- **Go 远端节点服务端可执行文件白名单（收窄远端命令与路径注入面）**：
   - `agent-remote-node` 的 `spawn_session` 与 `catalog_req` 不再接受客户端传入任意可执行路径，改为服务端白名单校验：默认仅允许启动 7 个内置 Coding Agent CLI（`agy`、`opencode`、`claude`、`codex`、`gemini`、`kiro-cli`、`droid`）及其服务端解析路径，并新增 `--allowed-bins` / `AGENT_REMOTE_ALLOWED_BINS` 启动参数供管理员显式授权自定义可执行路径；非白名单命令（如 `/bin/sh`）直接拒绝并返回 `disallowed_command`。
   - 同步收紧 `ResolveBinary`（拦截 `..` 与控制字符并校验 `filepath.Rel` 边界）、`resolveWorkBaseDir`（仅使用常量 Snap 包映射）与 `mcpbridge` 响应头（强制 `Content-Type: application/json; charset=utf-8` + `X-Content-Type-Options: nosniff`），并修复 `pubkey.go` 公钥指纹命名与无符号整数字段比较。
 - **Web 前端同源 API 路径段强编码（消除 `js/request-forgery` 告警）**：
@@ -195,6 +235,7 @@
 - **多形态前端与共享 SQLite 历史**：提供 Web / Electron 三栏工作台（含分屏对比、审批卡片、Subagent 蓝图编辑）、交互式终端 `ar chat` / `ar threads`、标准 ACP 桥接 `ar acp`、无头执行 `ar exec` 与 `--ephemeral` 远端无痕模式。
 - **零安装 SSH 兜底与配置管理**：支持 SSH / Tailscale SSH 免装节点接入、TOML 配置文件初始化（`ar init`）以及 GitHub Actions CI 与多平台 Release 自动发版流水线。
 
+[0.1.5-d]: https://github.com/jd04063221/agent-remote/compare/v0.1.5-c...v0.1.5-d
 [0.1.5-c]: https://github.com/jd04063221/agent-remote/compare/v0.1.5-b...v0.1.5-c
 [0.1.5-b]: https://github.com/jd04063221/agent-remote/compare/v0.1.5a...v0.1.5-b
 [0.1.5]: https://github.com/jd04063221/agent-remote/compare/v0.1.4...v0.1.5

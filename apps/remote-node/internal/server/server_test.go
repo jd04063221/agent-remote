@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -335,9 +336,30 @@ func TestOriginRejectionSessionOwnershipAndDetachedReaper(t *testing.T) {
 	}
 }
 
+// requireSymlinkSupport skips tests that assert on symlinked credentials when the OS refuses to
+// create symlinks (unprivileged Windows without Developer Mode), so they are reported as skipped
+// instead of failing for an environment reason.
+func requireSymlinkSupport(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write probe file: %v", err)
+	}
+	if err := os.Symlink(target, filepath.Join(dir, "link")); err != nil {
+		t.Skipf("symlinks unavailable on this host (%v); ephemeral isolation asserts on symlinked credentials", err)
+	}
+}
+
 func TestApplyEphemeralIsolation(t *testing.T) {
+	requireSymlinkSupport(t)
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
+	// os.UserHomeDir reads USERPROFILE on Windows, so HOME alone would leave the production
+	// code looking at the developer's real home directory and silently skipping isolation.
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", fakeHome)
+	}
 	t.Setenv("SNAP_USER_COMMON", "")
 	t.Setenv("XDG_DATA_HOME", "")
 
@@ -386,5 +408,25 @@ func TestApplyEphemeralIsolation(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(expectedXdg, "opencode", "opencode.db")); !os.IsNotExist(err) {
 		t.Fatalf("opencode.db must NOT be linked into ephemeral XDG dir")
+	}
+}
+func TestIsSafeSpawnEnvNameRejectsCodeLoadingVariables(t *testing.T) {
+	for _, name := range []string{
+		"LD_PRELOAD", "ld_preload", "DYLD_INSERT_LIBRARIES", "NODE_OPTIONS",
+		"BASH_ENV", "PATH", "Path", "PYTHONPATH", "GIT_SSH_COMMAND", "SHELL", "IFS",
+	} {
+		if isSafeSpawnEnvName(name) {
+			t.Fatalf("expected %q to be rejected: it can load foreign code into the agent CLI", name)
+		}
+	}
+	for _, name := range []string{"", " FOO", "FOO ", "1FOO", "FO-O", "FO=O", "FOO\nBAR"} {
+		if isSafeSpawnEnvName(name) {
+			t.Fatalf("expected malformed env name %q to be rejected", name)
+		}
+	}
+	for _, name := range []string{"OPENCODE_CONFIG_CONTENT", "AGENT_REMOTE_MCP_TOKEN", "_X1"} {
+		if !isSafeSpawnEnvName(name) {
+			t.Fatalf("expected %q to be allowed", name)
+		}
 	}
 }

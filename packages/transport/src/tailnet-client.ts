@@ -1,12 +1,14 @@
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import WebSocket from "ws";
-import type {
-  McpRpcReqPayload,
-  McpRpcResPayload,
-  MuxFrame,
-  SessionReadyPayload,
-  SpawnSessionPayload,
+import {
+  MuxFrameSchema,
+  SessionReadyPayloadSchema,
+  type McpRpcReqPayload,
+  type McpRpcResPayload,
+  type MuxFrame,
+  type SessionReadyPayload,
+  type SpawnSessionPayload,
 } from "@agent-remote/protocol";
 import { buildEd25519AuthHeader } from "./ed25519-auth.js";
 
@@ -75,7 +77,12 @@ export interface NodeHelloAck {
   os: string;
   arch: string;
   peerUser?: string;
+  /** Absent on nodes older than v0.1.5-d, which are treated as wire protocol version 1. */
+  protocolVersion?: number;
 }
+
+/** Wire protocol version this client speaks; must match `protocol.WireProtocolVersion` in Go. */
+export const WIRE_PROTOCOL_VERSION = 1;
 
 export interface NodeProbeResult {
   hostname: string;
@@ -242,6 +249,19 @@ export class TailnetDirectClient extends EventEmitter {
     return this.connected;
   }
 
+  /**
+   * True once a hello_ack has been seen, meaning the client owns live remote sessions and keeps
+   * retrying with backoff. Callers must not dispose such a client on a transient probe failure.
+   */
+  hasEverConnected(): boolean {
+    return this.hasConnectedOnce;
+  }
+
+  /** Number of remote sessions this client still tracks for resume after a reconnect. */
+  activeSessionCount(): number {
+    return this.channelsBySession.size;
+  }
+
   getStatus() {
     return {
       hostId: this.hostId,
@@ -339,11 +359,12 @@ export class TailnetDirectClient extends EventEmitter {
       ws.on("message", (raw) => {
         let frame: MuxFrame;
         try {
-          frame = JSON.parse(raw.toString("utf8")) as MuxFrame;
+          // Validate the envelope against the shared protocol schema instead of trusting the
+          // wire: a malformed or unknown frame is dropped rather than type-asserted.
+          const parsed = MuxFrameSchema.safeParse(JSON.parse(raw.toString("utf8")));
+          if (!parsed.success) return;
+          frame = parsed.data;
         } catch {
-          return;
-        }
-        if (!frame || typeof frame !== "object" || typeof frame.type !== "string") {
           return;
         }
 
@@ -354,6 +375,17 @@ export class TailnetDirectClient extends EventEmitter {
           this.hasConnectedOnce = true;
           this.reconnectAttempt = 0;
           this.helloAck = (frame.payload ?? {}) as NodeHelloAck;
+          // Hub and node ship separately, so surface an incompatible wire contract instead of
+          // failing later with confusing frame errors.
+          const nodeProtocol = Number(this.helloAck.protocolVersion ?? 1);
+          if (Number.isFinite(nodeProtocol) && nodeProtocol !== WIRE_PROTOCOL_VERSION) {
+            this.emit("protocol_mismatch", {
+              hostId: this.hostId,
+              nodeVersion: this.helloAck.nodeVersion,
+              nodeProtocolVersion: nodeProtocol,
+              clientProtocolVersion: WIRE_PROTOCOL_VERSION,
+            });
+          }
           this.startHeartbeat();
           this.emit("connected", this.helloAck);
           // Re-attach surviving remote sessions after reconnect
@@ -548,7 +580,13 @@ export class TailnetDirectClient extends EventEmitter {
       type: "spawn_session",
       payload: spec,
     });
-    const ready = frame.payload as SessionReadyPayload;
+    const readyParsed = SessionReadyPayloadSchema.safeParse(frame.payload);
+    if (!readyParsed.success) {
+      throw new Error(
+        `Remote node returned a malformed session_ready payload: ${readyParsed.error.message}`,
+      );
+    }
+    const ready = readyParsed.data;
     const ch = new ManagedChannel(
       ready,
       (f) => this.sendRaw(f),
@@ -594,10 +632,16 @@ export class TailnetDirectClient extends EventEmitter {
           type: "session_resume",
           payload: { sessionId: ch.sessionId, lastAckSeq: ch.lastAckSeq },
         });
-        const ready = frame.payload as SessionReadyPayload;
+        const ready = SessionReadyPayloadSchema.parse(frame.payload);
         this.channelsById.delete(ch.channel);
         ch.channel = ready.channel;
         this.channelsById.set(ch.channel, ch);
+        const dropped = Number(ready.replayDroppedFrames ?? 0);
+        if (Number.isFinite(dropped) && dropped > 0) {
+          // The node's ring buffer overflowed while we were away: tell listeners instead of
+          // silently resuming a stream with a hole in it.
+          ch.emit("replay_gap", { sessionId: ch.sessionId, droppedFrames: dropped });
+        }
       } catch {
         ch.emit("exit", { sessionId: ch.sessionId, exitCode: -1, error: "remote session lost" });
         this.channelsBySession.delete(ch.sessionId);

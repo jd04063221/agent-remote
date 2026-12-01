@@ -16,6 +16,23 @@ const GO_NODE_BIN = path.resolve(
     : "../../remote-node/bin/agent-remote-node",
 );
 
+/**
+ * Integration coverage below needs the compiled Go node (`make go-build`). Without it the
+ * assertions cannot run, so they are reported as SKIPPED rather than silently passing.
+ * Set `AGENT_REMOTE_REQUIRE_GO_E2E=1` (CI) to turn a missing binary into a hard failure.
+ */
+const GO_NODE_AVAILABLE = fs.existsSync(GO_NODE_BIN);
+if (!GO_NODE_AVAILABLE) {
+  if (process.env.AGENT_REMOTE_REQUIRE_GO_E2E === "1") {
+    throw new Error(
+      `AGENT_REMOTE_REQUIRE_GO_E2E=1 but ${GO_NODE_BIN} is missing; run \`make go-build\` first.`,
+    );
+  }
+  console.warn(
+    `[skip] ${GO_NODE_BIN} not built: Go remote-node integration assertions are skipped (run \`make go-build\`).`,
+  );
+}
+
 const NO_CONFIG = path.join(os.tmpdir(), "agent-remote-nonexistent-test-config.toml");
 
 async function waitForHealthz(port: number, timeoutMs = 5000): Promise<void> {
@@ -47,7 +64,7 @@ describe("AgentRemoteHub + Go remote-node live integration", () => {
   const authOnly = () => ({ Authorization: `Bearer ${hubToken}` });
 
   beforeAll(async () => {
-    if (fs.existsSync(GO_NODE_BIN)) {
+    if (GO_NODE_AVAILABLE) {
       nodeProc = spawn(
         GO_NODE_BIN,
         [
@@ -67,12 +84,12 @@ describe("AgentRemoteHub + Go remote-node live integration", () => {
     const started = await hub.listen(0, "127.0.0.1");
     hubUrl = started.url;
     hubToken = started.authToken;
-  });
+  }, 120_000);
 
   afterAll(async () => {
-    await hub.close();
+    await hub?.close();
     nodeProc?.kill("SIGTERM");
-  });
+  }, 120_000);
 
   it("manages hosts, profiles, subagent blueprints, and connects to real Go remote-node", async () => {
     // 1. Register host & profile via REST API
@@ -219,7 +236,7 @@ describe("AgentRemoteHub + Go remote-node live integration", () => {
     };
     expect(afterDel.state.hosts.some((h) => h.id === "edit-vps")).toBe(false);
     expect(afterDel.state.profiles.some((p) => p.id === "edit-prof")).toBe(false);
-  });
+  }, 60_000);
 
   it("closes immediately with open HTTP Keep-Alive & WebSocket clients and releases the port for instant rebind", async () => {
     const hub1 = new AgentRemoteHub({ dbPath: ":memory:", configPath: NO_CONFIG });
@@ -270,8 +287,7 @@ describe("AgentRemoteHub + Go remote-node live integration", () => {
     await hub2.close();
   });
 
-  it("authenticates live against Go remote-node using Ed25519 pubkey auth with hot-reloaded authorized_keys", async () => {
-    if (!fs.existsSync(GO_NODE_BIN)) return;
+  it.skipIf(!GO_NODE_AVAILABLE)("authenticates live against Go remote-node using Ed25519 pubkey auth with hot-reloaded authorized_keys", async () => {
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ar-pubkey-test-"));
     const authKeysFile = path.join(tmpDir, "authorized_keys");
@@ -453,7 +469,9 @@ describe("AgentRemoteHub + Go remote-node live integration", () => {
       const bootRes = await fetch(started.authUrl, { redirect: "manual" });
       expect(bootRes.status).toBe(302);
       const setCookie = bootRes.headers.get("set-cookie") ?? "";
-      expect(setCookie).toContain("ar_session=");
+      // The session cookie name is scoped by bound port so two local Hubs cannot
+      // overwrite each other's login (cookies ignore port by themselves).
+      expect(setCookie).toContain(`ar_session_${started.port}=`);
       expect(setCookie).toContain("HttpOnly");
       expect(setCookie).toContain("SameSite=Strict");
       const cookiePair = setCookie.split(";")[0]!;

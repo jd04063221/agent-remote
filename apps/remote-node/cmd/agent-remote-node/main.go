@@ -31,6 +31,7 @@ func main() {
 	allowedOriginsFlag := flag.String("allowed-origins", os.Getenv("AGENT_REMOTE_ALLOWED_ORIGINS"), "Comma-separated allowed browser Origin URLs for /v1/ws (empty = reject all browser Origin headers)")
 	allowedBinsFlag := flag.String("allowed-bins", os.Getenv("AGENT_REMOTE_ALLOWED_BINS"), "Comma-separated extra allowed executable names or paths in addition to the 7 built-in agent CLIs")
 	detachedTTL := flag.Duration("detached-session-ttl", 10*time.Minute, "Idle TTL before reaping disconnected remote sessions")
+	expectedHostsFlag := flag.String("expected-hosts", os.Getenv("AGENT_REMOTE_EXPECTED_HOSTS"), "Comma-separated Host header values this node answers to (pubkey mode: required for Ed25519 Host binding to be enforceable)")
 	flag.Parse()
 
 	if targetEnv := strings.TrimSpace(*envFilePath); targetEnv != "" {
@@ -74,10 +75,18 @@ func main() {
 		}
 	}
 
+	expectedHosts := make(map[string]struct{})
+	for _, h := range strings.Split(*expectedHostsFlag, ",") {
+		if trimmed := strings.ToLower(strings.TrimSpace(h)); trimmed != "" {
+			expectedHosts[trimmed] = struct{}{}
+		}
+	}
+
 	authenticator := auth.New(auth.Config{
 		Mode:               auth.Mode(*authMode),
 		AllowedUsers:       allowed,
 		DevToken:           resolvedToken,
+		ExpectedHosts:      expectedHosts,
 		AuthorizedKeys:     resolvedAuthKeys,
 		AuthorizedKeysFile: resolvedAuthKeysFile,
 		TailscaledSock:     *tailscaledSock,
@@ -119,6 +128,9 @@ func main() {
 	go func() {
 		log.Printf("agent-remote-node v%s listening on %s (auth=%s, maxSessions=%d)",
 			server.NodeVersion, *listenAddr, *authMode, *maxSessions)
+		if auth.Mode(*authMode) == auth.ModePubKey && len(expectedHosts) == 0 {
+			log.Printf("security notice: --expected-hosts is unset, so Ed25519 Host binding cannot be enforced; a signature captured for another node reachable with the same key could be relayed here")
+		}
 		if auth.Mode(*authMode) == auth.ModeTailscaleServe && resolvedToken == "" {
 			log.Printf("security notice: tailscale-serve trusts loopback Tailscale-User-Login headers; on multi-user hosts also set --token or use --auth-mode pubkey")
 		}

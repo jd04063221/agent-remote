@@ -23,6 +23,7 @@ import {
   WorkspaceSandbox,
   WorktreeManager,
   type PermissionMode,
+  type PolicyRule,
 } from "@agent-remote/tool-plane";
 import { TailnetDirectClient } from "@agent-remote/transport";
 
@@ -129,6 +130,8 @@ export interface InteractiveChatOptions {
   model?: string;
   effort?: ThinkingEffort;
   mode?: PermissionMode;
+  /** Compiled `[permissions]` rules from config.toml; without them `ar chat` ignores deny rules. */
+  policyRules?: PolicyRule[];
   cwd: string;
   dbPath?: string;
   noSave?: boolean;
@@ -242,7 +245,7 @@ export async function runInteractiveChat(options: InteractiveChatOptions): Promi
   const rtt = await client.ping();
 
   const initialMode = options.mode ?? (thread?.mode as PermissionMode) ?? "default";
-  const policy = new PolicyEngine({ mode: initialMode });
+  const policy = new PolicyEngine({ mode: initialMode, rules: options.policyRules ?? [] });
   const sandbox = new WorkspaceSandbox({
     workspaceRoot: effectiveCwd,
     allowOutsideWorkspace: initialMode === "full-access",

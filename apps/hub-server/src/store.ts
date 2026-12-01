@@ -224,6 +224,14 @@ export class HubStore {
     if (!colSet.has("ephemeral_remote")) {
       this.db.exec("ALTER TABLE threads ADD COLUMN ephemeral_remote INTEGER NOT NULL DEFAULT 0");
     }
+    // Records which Hub process currently drives a running thread so a second Hub sharing this
+    // SQLite file (e.g. desktop app + `ar hub`) never resets another live process's threads.
+    if (!colSet.has("active_instance_id")) {
+      this.db.exec("ALTER TABLE threads ADD COLUMN active_instance_id TEXT");
+    }
+    if (!colSet.has("active_heartbeat_at")) {
+      this.db.exec("ALTER TABLE threads ADD COLUMN active_heartbeat_at TEXT");
+    }
   }
 
   private seedDefaults(): void {
@@ -480,23 +488,73 @@ export class HubStore {
     return Boolean(row);
   }
 
-  resetStaleActiveThreads(): number {
-    const now = new Date().toISOString();
-    const res = this.db
+  /**
+   * Clears `running` / `waiting_approval` threads left behind by a crashed Hub.
+   *
+   * Threads whose owning instance is still heartbeating are left untouched, so starting a second
+   * Hub on the same database cannot knock out turns that another live process is driving.
+   */
+  resetStaleActiveThreads(ownInstanceId?: string, staleAfterMs = 90_000): number {
+    const now = Date.now();
+    const rows = this.db
       .prepare(
-        "UPDATE threads SET status = 'idle', updated_at = ? WHERE status IN ('running', 'waiting_approval')",
+        "SELECT id, active_instance_id, active_heartbeat_at FROM threads WHERE status IN ('running', 'waiting_approval')",
       )
-      .run(now);
-    return Number(res.changes ?? 0);
+      .all() as Array<Record<string, unknown>>;
+
+    const stmt = this.db.prepare(
+      "UPDATE threads SET status = 'idle', active_instance_id = NULL, active_heartbeat_at = NULL, updated_at = ? WHERE id = ?",
+    );
+    const nowIso = new Date(now).toISOString();
+    let changed = 0;
+    for (const row of rows) {
+      const owner = row.active_instance_id ? String(row.active_instance_id) : undefined;
+      const beatRaw = row.active_heartbeat_at ? String(row.active_heartbeat_at) : undefined;
+      const beatMs = beatRaw ? Date.parse(beatRaw) : NaN;
+      const ownedByLiveOtherInstance =
+        Boolean(owner) &&
+        owner !== ownInstanceId &&
+        Number.isFinite(beatMs) &&
+        now - beatMs < staleAfterMs;
+      if (ownedByLiveOtherInstance) continue;
+      stmt.run(nowIso, String(row.id));
+      changed++;
+    }
+    return changed;
   }
 
-  updateThreadStatus(id: string, status: ThreadRecord["status"]): ThreadRecord | undefined {
+  updateThreadStatus(
+    id: string,
+    status: ThreadRecord["status"],
+    instanceId?: string,
+  ): ThreadRecord | undefined {
     const now = new Date().toISOString();
+    const isActive = status === "running" || status === "waiting_approval";
     const res = this.db
-      .prepare("UPDATE threads SET status = ?, updated_at = ? WHERE id = ?")
-      .run(status, now, id);
+      .prepare(
+        "UPDATE threads SET status = ?, active_instance_id = ?, active_heartbeat_at = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(
+        status,
+        isActive ? (instanceId ?? null) : null,
+        isActive ? now : null,
+        now,
+        id,
+      );
     if (Number(res.changes ?? 0) === 0) return undefined;
     return this.getThread(id);
+  }
+
+  /** Refreshes the liveness heartbeat for threads this Hub instance is actively driving. */
+  touchActiveThreads(instanceId: string, threadIds: string[]): void {
+    if (threadIds.length === 0) return;
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      "UPDATE threads SET active_instance_id = ?, active_heartbeat_at = ? WHERE id = ? AND status IN ('running', 'waiting_approval')",
+    );
+    for (const id of threadIds) {
+      stmt.run(instanceId, now, id);
+    }
   }
 
   updateThreadRemoteSession(id: string, remoteSessionId: string): ThreadRecord | undefined {

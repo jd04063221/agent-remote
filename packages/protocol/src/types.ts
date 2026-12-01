@@ -13,6 +13,21 @@ export const AGENT_KINDS = [
 export const AgentKindSchema = z.enum(AGENT_KINDS);
 export type AgentKind = z.infer<typeof AgentKindSchema>;
 
+/**
+ * Agents whose CLI exposes a real "no persistent history" switch, so `--ephemeral` / incognito
+ * threads leave no conversation record on the remote host. The remaining agents only get an
+ * isolated throwaway workdir, which does not stop the CLI from writing its own history.
+ */
+export const AGENTS_WITH_REMOTE_INCOGNITO = [
+  "antigravity",
+  "opencode",
+  "claude",
+  "codex",
+] as const satisfies readonly AgentKind[];
+
+export function supportsRemoteIncognito(agent: AgentKind): boolean {
+  return (AGENTS_WITH_REMOTE_INCOGNITO as readonly string[]).includes(agent);
+}
 export const THINKING_EFFORTS = [
   "off",
   "minimal",
@@ -214,6 +229,8 @@ export const SessionReadyPayloadSchema = z.object({
   workdir: z.string(),
   mcpEndpointUrl: z.string().optional(),
   mcpBearerToken: z.string().optional(),
+  /** Set by remote-node when the event ring overflowed while the Hub was disconnected. */
+  replayDroppedFrames: z.number().int().nonnegative().optional(),
 });
 export type SessionReadyPayload = z.infer<typeof SessionReadyPayloadSchema>;
 

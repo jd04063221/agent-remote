@@ -12,8 +12,10 @@ describe("TOML configuration loader", () => {
     expect(cfg.hosts["us-vps"]?.transport).toBe("tailnet-direct");
     expect(cfg.profiles["us-opencode"]?.default_model).toBe("deepseek/deepseek-4.1-flash");
     expect(cfg.subagents.explorer?.execution_mode).toBe("federated");
-    expect(cfg.task_presets["agy-quota-saver"]?.quota_saver_mode).toBe(true);
     expect(cfg.permissions.deny).toContain("command(sudo *)");
+    // Retired keys must not reappear in the starter file users copy from.
+    expect(STARTER_CONFIG_TOML).not.toContain("expose_over_tailscale");
+    expect(STARTER_CONFIG_TOML).not.toContain("task_presets");
   });
 
   it("parses compact permission rule expressions", () => {

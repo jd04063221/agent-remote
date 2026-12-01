@@ -46,25 +46,6 @@ const SubagentEntrySchema = z.object({
   default_effort: ThinkingEffortSchema.optional(),
 });
 
-const TaskPresetSchema = z.object({
-  main_profile: z.string(),
-  main_model: z.string().optional(),
-  main_effort: ThinkingEffortSchema.optional(),
-  quota_saver_mode: z.boolean().default(false),
-  subagents: z
-    .record(
-      z.string(),
-      z.object({
-        enabled: z.boolean().default(true),
-        profile: z.string().optional(),
-        host: z.string().optional(),
-        model: z.string().optional(),
-        effort: ThinkingEffortSchema.optional(),
-        mode: SubagentExecutionModeSchema.optional(),
-      }),
-    )
-    .default({}),
-});
 
 const LocalMcpEntrySchema = z.object({
   command: z.string(),
@@ -73,10 +54,11 @@ const LocalMcpEntrySchema = z.object({
 });
 
 export const AgentRemoteConfigSchema = z.object({
+  // Unknown keys are ignored, so retired options (`expose_over_tailscale`, `task_presets`)
+  // left in an existing config.toml stay harmless instead of failing the load.
   hub: z
     .object({
       bind: z.string().default("127.0.0.1:3775"),
-      expose_over_tailscale: z.boolean().default(false),
       default_profile: z.string().optional(),
       db_path: z.string().optional(),
       ephemeral_remote: z.boolean().default(false),
@@ -85,7 +67,6 @@ export const AgentRemoteConfigSchema = z.object({
   hosts: z.record(z.string(), HostEntrySchema).default({}),
   profiles: z.record(z.string(), ProfileEntrySchema).default({}),
   subagents: z.record(z.string(), SubagentEntrySchema).default({}),
-  task_presets: z.record(z.string(), TaskPresetSchema).default({}),
   permissions: z
     .object({
       default_mode: z
@@ -134,7 +115,6 @@ export function loadAgentRemoteConfig(options?: {
         hosts: { ...merged.hosts, ...proj.hosts },
         profiles: { ...merged.profiles, ...proj.profiles },
         subagents: { ...merged.subagents, ...proj.subagents },
-        task_presets: { ...merged.task_presets, ...proj.task_presets },
         permissions: {
           default_mode: proj.permissions.default_mode ?? merged.permissions.default_mode,
           allow: [...merged.permissions.allow, ...proj.permissions.allow],
@@ -224,7 +204,6 @@ export function compileConfiguredPermissionRules(
 
 export const STARTER_CONFIG_TOML = `[hub]
 bind = "127.0.0.1:3775"
-expose_over_tailscale = false
 default_profile = "us-agy"
 ephemeral_remote = false
 
@@ -234,6 +213,8 @@ transport = "tailnet-direct"
 endpoint = "wss://us-vps.your-tailnet.ts.net/v1/ws"
 auth = "tailscale-serve"
 max_concurrent_sessions = 8
+# Extra flags passed to the ssh client for transport = "tailscale-ssh" / "openssh" hosts:
+# ssh_args = ["-i", "~/.ssh/id_ed25519", "-p", "2222"]
 
 [profiles.us-agy]
 name = "Antigravity @ US"
@@ -257,13 +238,6 @@ execution_mode = "federated"
 default_profile = "us-opencode"
 default_model = "deepseek/deepseek-4.1-flash"
 default_effort = "low"
-
-[task_presets.agy-quota-saver]
-main_profile = "us-agy"
-main_effort = "xhigh"
-quota_saver_mode = true
-[task_presets.agy-quota-saver.subagents]
-explorer = { profile = "us-opencode", model = "deepseek/deepseek-4.1-flash", effort = "low", mode = "federated" }
 
 [permissions]
 default_mode = "default"

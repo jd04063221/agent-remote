@@ -30,6 +30,62 @@ export interface AcpClientSessionOptions {
  * (Antigravity `agy acp`, OpenCode `opencode acp`, Gemini `gemini --acp`, Kiro `kiro-cli acp`)
  * over a multiplexed Tailnet WSS channel or local stdio channel.
  */
+const LOCAL_MCP_SERVER_NAME = "agent_remote_local";
+const LOCAL_DELEGATION_TOOLS = new Set(["dispatch_subagent", "call_remote_model"]);
+
+/**
+ * True only when a string is a plain tool identifier (optionally with a human-readable
+ * separator) that names this Hub's local MCP server. Free-form text containing shell
+ * metacharacters, quotes, or symbols is model-controlled prose, never an identity.
+ */
+function namesLocalMcpTool(raw: string): boolean {
+  const value = raw.toLowerCase().trim();
+  if (!value || value.length > 200) return false;
+  if (!/^[a-z0-9_.:/-]+(?: [a-z0-9_.:/-]+)*$/.test(value)) return false;
+  const stripped = value.startsWith("mcp__") ? value.slice("mcp__".length) : value;
+  if (LOCAL_DELEGATION_TOOLS.has(stripped)) return true;
+  if (stripped.startsWith("local_mcp__")) return true;
+  if (stripped === LOCAL_MCP_SERVER_NAME) return true;
+  return ["__", "/", ".", ":", " ", "-"].some((sep) =>
+    stripped.startsWith(LOCAL_MCP_SERVER_NAME + sep),
+  );
+}
+
+/**
+ * Decides whether an ACP `session/request_permission` refers to a tool served by this Hub's
+ * local MCP bridge (which already enforces the sandbox and Policy Gate) rather than a remote
+ * built-in file/shell tool.
+ *
+ * Only structured identity fields are trusted. `title` is advisory free text that the model can
+ * influence, so it is consulted solely when the agent supplied no structured identity at all,
+ * and never for tool kinds that denote remote built-in file or shell access.
+ */
+export function isLocalMcpToolCall(toolCall: Record<string, unknown>): boolean {
+  const kind = typeof toolCall.kind === "string" ? toolCall.kind.toLowerCase().trim() : "";
+  if (
+    kind === "execute" ||
+    kind === "edit" ||
+    kind === "delete" ||
+    kind === "move" ||
+    kind === "read" ||
+    kind === "search" ||
+    kind === "fetch"
+  ) {
+    return false;
+  }
+
+  const structured = [toolCall.serverName, toolCall.toolName, toolCall.name].filter(
+    (v): v is string => typeof v === "string" && v.trim() !== "",
+  );
+  if (structured.length > 0) {
+    return structured.some((f) => namesLocalMcpTool(f));
+  }
+
+  if (kind === "mcp") return true;
+
+  const title = typeof toolCall.title === "string" ? toolCall.title : "";
+  return title.trim() !== "" && namesLocalMcpTool(title);
+}
 export class AcpRemoteSession extends EventEmitter {
   private readonly channel: RemoteSessionChannel;
   private readonly toolEngine: LocalToolEngine;
@@ -80,7 +136,7 @@ export class AcpRemoteSession extends EventEmitter {
       },
       clientInfo: {
         name: "agent-remote",
-        version: process.env.AGENT_REMOTE_VERSION?.trim() || "0.1.5-c",
+        version: process.env.AGENT_REMOTE_VERSION?.trim() || "0.1.5-d",
       },
     })) as Record<string, unknown>;
     const caps = res.agentCapabilities as
@@ -222,11 +278,20 @@ export class AcpRemoteSession extends EventEmitter {
     });
   }
 
-  async setModelAndEffort(model?: string, effort?: ThinkingEffort): Promise<void> {
+  /**
+   * Applies model / thinking-effort selection to a live ACP session.
+   * Returns human-readable warnings for selections the backend refused, so the caller can tell
+   * the user instead of silently running the previous model.
+   */
+  async setModelAndEffort(model?: string, effort?: ThinkingEffort): Promise<string[]> {
+    const warnings: string[] = [];
     if (model) {
+      let lastError: string | undefined;
       try {
         await this.setConfigOption("model", model);
-      } catch {
+        lastError = undefined;
+      } catch (err) {
+        lastError = (err as Error).message;
         // Some ACP backends (e.g. OpenCode ACP) expose `session/set_model` instead of config options
         if (this.remoteSessionId) {
           try {
@@ -234,19 +299,28 @@ export class AcpRemoteSession extends EventEmitter {
               sessionId: this.remoteSessionId,
               modelId: model,
             });
-          } catch {
-            // Startup config (e.g. OPENCODE_CONFIG_CONTENT) already applied the model
+            lastError = undefined;
+          } catch (err2) {
+            lastError = (err2 as Error).message;
           }
         }
+      }
+      if (lastError) {
+        warnings.push(
+          `Model "${model}" could not be applied to the live session (${lastError}); the turn runs on the model chosen at session startup.`,
+        );
       }
     }
     if (effort) {
       try {
         await this.setConfigOption("thought_level", effort);
-      } catch {
-        // Backend/model does not accept dynamic thought_level changes
+      } catch (err) {
+        warnings.push(
+          `Thinking effort "${effort}" could not be applied to the live session (${(err as Error).message}); the backend keeps its current depth.`,
+        );
       }
     }
+    return warnings;
   }
 
   async prompt(text: string, options?: { timeoutMs?: number }): Promise<unknown> {
@@ -496,39 +570,7 @@ export class AcpRemoteSession extends EventEmitter {
       if (method === "session/request_permission") {
         const toolCall = (params.toolCall ?? {}) as Record<string, unknown>;
         const options = (params.options ?? []) as Array<{ optionId: string; kind?: string }>;
-        // Inspect ONLY structured tool identity metadata (never rawInput/arguments/content)
-        // so model-controlled arguments cannot spoof local MCP identity.
-        const kind = typeof toolCall.kind === "string" ? toolCall.kind.toLowerCase().trim() : "";
-        const identityFields = [
-          toolCall.serverName,
-          toolCall.toolName,
-          toolCall.name,
-          toolCall.title,
-        ]
-          .filter((v): v is string => typeof v === "string")
-          .map((v) => v.toLowerCase().trim());
-
-        const isRemoteBuiltinKind =
-          kind === "execute" ||
-          kind === "edit" ||
-          kind === "delete" ||
-          kind === "read" ||
-          kind === "search" ||
-          kind === "fetch";
-
-        const isLocalMcp =
-          !isRemoteBuiltinKind &&
-          (kind === "mcp" ||
-            identityFields.some(
-              (f) =>
-                f === "agent_remote_local" ||
-                f === "dispatch_subagent" ||
-                f === "call_remote_model" ||
-                f.startsWith("agent_remote_local") ||
-                f.startsWith("local_mcp__") ||
-                f.startsWith("mcp__agent_remote_local") ||
-                f.includes("agent_remote_local/"),
-            ));
+        const isLocalMcp = isLocalMcpToolCall(toolCall);
 
         if (isLocalMcp || !this.blockRemoteBuiltins) {
           const allowOpt =
