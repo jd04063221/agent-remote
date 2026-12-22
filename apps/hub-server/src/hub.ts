@@ -2428,6 +2428,13 @@ export class AgentRemoteHub {
         return sendJson(res, 200, this.getFullState());
       }
 
+      if (pathname === "/api/search" && req.method === "GET") {
+        const q = url.searchParams.get("q") ?? "";
+        const limitRaw = Number(url.searchParams.get("limit") ?? 20);
+        const limit = Number.isFinite(limitRaw) ? limitRaw : 20;
+        return sendJson(res, 200, { query: q, results: this.store.searchEvents(q, limit) });
+      }
+
       if (pathname === "/api/auth/keygen" && req.method === "POST") {
         const body = (await readJsonBody(req)) as {
           type?: "ed25519" | "token";

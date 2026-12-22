@@ -98,8 +98,51 @@ const DEFAULT_BLUEPRINTS: SubagentBlueprint[] = [
   },
 ];
 
+const INDEXED_PAYLOAD_KEYS = ["text", "preview", "message", "output", "summary", "title", "prompt"];
+
+/** 抽出值得检索的文本字段（避免把整份 JSON 塞进索引）。 */
+function indexableText(payload: Record<string, unknown>): string {
+  const parts: string[] = [];
+  for (const key of INDEXED_PAYLOAD_KEYS) {
+    const value = payload[key];
+    if (typeof value === "string" && value.trim()) parts.push(value.trim());
+  }
+  return parts.join("\n").slice(0, 64 * 1024);
+}
+
+/**
+ * CJK 文本没有空格分词，unicode61 会把整段中文当成一个 token。
+ * 索引与查询两侧都按“一字一 token”处理，才能支持中文子串检索。
+ */
+const CJK_CHAR = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]/;
+
+export function normalizeCjkForIndex(text: string): string {
+  let out = "";
+  for (const ch of text) out += CJK_CHAR.test(ch) ? ` ${ch} ` : ch;
+  return out.replace(/\s+/g, " ").trim();
+}
+
+/** 把自由文本转成安全的 FTS5 查询：每个词加引号，内部引号翻倍；CJK 词展开为字符短语。 */
+export function toFtsQuery(query: string): string {
+  const terms = query
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .slice(0, 12);
+  return terms
+    .map((term) => {
+      const hasCjk = [...term].some((ch) => CJK_CHAR.test(ch));
+      const body = hasCjk
+        ? [...term].join(" ")
+        : term;
+      return `"${body.replaceAll('"', '""')}"`;
+    })
+    .join(" ");
+}
+
 export class HubStore {
   private readonly db: DatabaseSync;
+  private ftsEnabled = false;
 
   constructor(dbPath: string) {
     if (dbPath !== ":memory:") {
@@ -122,10 +165,15 @@ export class HubStore {
       }
     }
     this.migrate();
+    this.backfillSearchIndex();
     this.seedDefaults();
   }
 
+  private closed = false;
+
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
     this.db.close();
   }
 
@@ -205,6 +253,23 @@ export class HubStore {
       );
       CREATE INDEX IF NOT EXISTS idx_thread_events_tid ON thread_events(thread_id, id);
     `);
+
+    // 会话全文检索：FTS5 外部内容表由 appendEvent 同步维护（不依赖触发器，行为可测）。
+    try {
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS thread_events_fts USING fts5(
+          thread_id UNINDEXED,
+          event_id UNINDEXED,
+          kind UNINDEXED,
+          body,
+          tokenize = 'unicode61'
+        );
+      `);
+      this.ftsEnabled = true;
+    } catch {
+      // 极简 SQLite 构建可能没有 FTS5：退化为无全文检索，其余功能不受影响。
+      this.ftsEnabled = false;
+    }
 
     // Forward-compatible column migrations for existing ~/.config/agent-remote/hub.sqlite files
     const hostCols = this.db.prepare("PRAGMA table_info(hosts)").all() as Array<{ name: string }>;
@@ -608,6 +673,13 @@ export class HubStore {
   }
 
   deleteThread(id: string): void {
+    if (this.ftsEnabled) {
+      try {
+        this.db.prepare("DELETE FROM thread_events_fts WHERE thread_id = ?").run(id);
+      } catch {
+        // 索引损坏不影响删除主数据
+      }
+    }
     this.db.prepare("DELETE FROM thread_events WHERE thread_id = ?").run(id);
     this.db.prepare("DELETE FROM threads WHERE id = ?").run(id);
   }
@@ -619,13 +691,89 @@ export class HubStore {
         "INSERT INTO thread_events (thread_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?)",
       )
       .run(threadId, kind, JSON.stringify(payload), createdAt);
+    const eventId = Number(res.lastInsertRowid);
+    this.indexEvent(eventId, threadId, kind, payload);
     return {
-      id: Number(res.lastInsertRowid),
+      id: eventId,
       threadId,
       kind,
       payload,
       createdAt,
     };
+  }
+
+  /** 把事件的可检索文本写进 FTS 索引；无文本内容的事件不索引。 */
+  private indexEvent(
+    eventId: number,
+    threadId: string,
+    kind: string,
+    payload: Record<string, unknown>,
+  ): void {
+    if (!this.ftsEnabled) return;
+    const body = normalizeCjkForIndex(indexableText(payload));
+    if (!body) return;
+    try {
+      this.db
+        .prepare("INSERT INTO thread_events_fts (thread_id, event_id, kind, body) VALUES (?, ?, ?, ?)")
+        .run(threadId, String(eventId), kind, body);
+    } catch {
+      // 索引写入失败不应影响事件落盘
+    }
+  }
+
+  /** 启动时补齐历史事件的索引（只补尚未入索引的 id）。 */
+  private backfillSearchIndex(): void {
+    if (!this.ftsEnabled) return;
+    try {
+      const max = this.db
+        .prepare("SELECT COALESCE(MAX(CAST(event_id AS INTEGER)), 0) AS m FROM thread_events_fts")
+        .get() as { m: number };
+      const rows = this.db
+        .prepare("SELECT id, thread_id, kind, payload_json FROM thread_events WHERE id > ? ORDER BY id")
+        .all(max.m) as Array<{ id: number; thread_id: string; kind: string; payload_json: string }>;
+      for (const row of rows) {
+        let payload: Record<string, unknown> = {};
+        try {
+          payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        this.indexEvent(Number(row.id), row.thread_id, row.kind, payload);
+      }
+    } catch {
+      // 索引不可用时不阻塞启动
+    }
+  }
+
+  /**
+   * 全文检索事件正文。查询里的每个词都会被当作字面量（引号包裹），
+   * 因此用户输入的分号、星号等 FTS 语法字符不会造成解析错误。
+   */
+  searchEvents(
+    query: string,
+    limit = 20,
+  ): Array<{ threadId: string; eventId: number; kind: string; snippet: string }> {
+    if (!this.ftsEnabled) return [];
+    const match = toFtsQuery(query);
+    if (!match) return [];
+    const clamped = Math.max(1, Math.min(100, Math.floor(limit)));
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT thread_id AS threadId,
+                  CAST(event_id AS INTEGER) AS eventId,
+                  kind,
+                  snippet(thread_events_fts, 3, '【', '】', '…', 16) AS snippet
+           FROM thread_events_fts
+           WHERE thread_events_fts MATCH ?
+           ORDER BY rank
+           LIMIT ?`,
+        )
+        .all(match, clamped) as Array<{ threadId: string; eventId: number; kind: string; snippet: string }>;
+      return rows;
+    } catch {
+      return [];
+    }
   }
 
   listEvents(threadId: string, limit = 500, beforeId?: number): ThreadEventRecord[] {
