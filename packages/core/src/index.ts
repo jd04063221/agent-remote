@@ -4,6 +4,7 @@ import {
   type SubagentBlueprint,
   type ThinkingEffort,
 } from "@agent-remote/protocol";
+import { compactHistory } from "./compaction.js";
 
 /**
  * Driver abstraction note: the live per-agent abstraction is `UnifiedDriverSession` and
@@ -153,10 +154,17 @@ export function formatLocalHistoryContext(
 
   if (turns.length === 0) return "";
 
+  // 超出预算时不再硬截断：更早的轮次压成“结论行”摘要，最近若干轮原样保留。
+  const compacted = compactHistory(turns, { maxChars });
   const rendered: string[] = [];
-  let used = 0;
-  for (let i = turns.length - 1; i >= 0; i--) {
-    const t = turns[i]!;
+  if (compacted.summary) {
+    rendered.push(
+      `[Earlier ${compacted.replacedTurns} turns compacted: ${compacted.omittedChars} chars replaced by this summary]`,
+      compacted.summary,
+      "",
+    );
+  }
+  for (const t of compacted.turns) {
     const clean = t.text.trim();
     if (!clean) continue;
     const prefix =
@@ -165,10 +173,7 @@ export function formatLocalHistoryContext(
         : t.role === "subagent"
           ? `Subagent(${t.label ?? "worker"}): `
           : "Assistant: ";
-    const entry = `${prefix}${clean}`;
-    if (used + entry.length > maxChars && rendered.length > 0) break;
-    rendered.unshift(entry.slice(0, maxChars));
-    used += entry.length;
+    rendered.push(`${prefix}${clean}`);
   }
 
   if (rendered.length === 0) return "";
@@ -186,3 +191,4 @@ export function formatLocalHistoryContext(
 export { describeLocalRuntimeEnv } from "@agent-remote/protocol";
 
 export * from "./config.js";
+export * from "./compaction.js";
