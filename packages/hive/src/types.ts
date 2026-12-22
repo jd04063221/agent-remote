@@ -1,0 +1,182 @@
+/**
+ * Hive 群记录（append-only）与折叠结果的数据模型。
+ *
+ * 设计来源：agent 之间的"群"不是可变状态，而是一串不可变记录；任何人拿到同一批记录，
+ * 按同一套规则折叠，得到同一个群（与到达顺序无关）。因此所有记录都带逻辑时钟
+ * `at: [clock, node]`，用于在无锁、多副本的前提下给出确定的全序。
+ */
+
+/** 逻辑时钟 + 写入节点标识；字典序比较即全序。 */
+export type Lamport = readonly [clock: number, node: string];
+
+export interface HiveRecordBase {
+  /** 全局唯一记录 id（建议 `<node>/<clock>/<random>`），重复 id 只保留第一条。 */
+  id: string;
+  at: Lamport;
+  /** 仅用于展示与清理，不参与冲突判定。 */
+  time: string;
+  /** 写入者：席位 id 或 `human`。 */
+  by: string;
+}
+
+export interface SeatInit {
+  id: string;
+  agent: string;
+  node: string;
+  label?: string;
+  cwd?: string;
+}
+
+export type TaskState = "open" | "doing" | "need" | "done" | "dropped";
+
+export interface TaskInit {
+  id: string;
+  title: string;
+  details?: string;
+  steps?: string[];
+  needs?: string[];
+  /** 指定席位；未指定则由调度器派给空闲成员。 */
+  for?: string;
+}
+
+export interface TaskCheck {
+  name: string;
+  state: "passed" | "failed" | "skipped";
+}
+
+export interface TaskReport {
+  summary?: string;
+  changed?: string[];
+  checks?: TaskCheck[];
+  remaining?: string[];
+}
+
+export interface TaskChange {
+  state?: TaskState;
+  seat?: string;
+  /** 已完成到第几步（0 表示未开始）。 */
+  stepIndex?: number;
+  made?: string[];
+  report?: TaskReport;
+  note?: string;
+}
+
+export type AskKind = "permission" | "question";
+
+export interface AskOption {
+  id: string;
+  label: string;
+  kind?: string;
+}
+
+export interface AskInit {
+  id: string;
+  kind: AskKind;
+  title: string;
+  text?: string;
+  options?: AskOption[];
+  /** 问题是否也接受人自己输入的回答。 */
+  free?: boolean;
+}
+
+export type HiveRecord =
+  | (HiveRecordBase & { type: "open"; title: string; cwd?: string; each?: boolean })
+  | (HiveRecordBase & { type: "seat"; seat: SeatInit })
+  | (HiveRecordBase & { type: "say"; text: string; to?: string[]; about?: string })
+  | (HiveRecordBase & { type: "add"; task: TaskInit })
+  | (HiveRecordBase & { type: "task"; taskId: string; on?: string; change: TaskChange })
+  | (HiveRecordBase & { type: "ask"; ask: AskInit })
+  | (HiveRecordBase & { type: "answer"; askId: string; optionId?: string; text?: string })
+  | (HiveRecordBase & { type: "finished"; summary?: string });
+
+export interface Seat {
+  id: string;
+  agent: string;
+  node: string;
+  label?: string;
+  cwd?: string;
+}
+
+/** 一次被采纳/被拒绝的任务改动，保留成审计轨迹（Hive 的"多出来的一份也留着"）。 */
+export interface TaskChangeRecord {
+  recordId: string;
+  by: string;
+  at: Lamport;
+  change: TaskChange;
+  /** false 表示与已采纳改动冲突而被保留为历史。 */
+  applied: boolean;
+}
+
+export interface Task {
+  id: string;
+  title: string;
+  details?: string;
+  steps: string[];
+  needs: string[];
+  for?: string;
+  state: TaskState;
+  seat?: string;
+  stepIndex: number;
+  made: string[];
+  report?: TaskReport;
+  /** 当前生效改动来自哪条记录。 */
+  currentRecordId: string;
+  updatedAt: Lamport;
+  history: TaskChangeRecord[];
+}
+
+export interface RoomMessage {
+  recordId: string;
+  by: string;
+  at: Lamport;
+  text: string;
+  to?: string[];
+  about?: string;
+  kind: "say";
+}
+
+export interface Ask {
+  id: string;
+  kind: AskKind;
+  title: string;
+  text?: string;
+  options: AskOption[];
+  free: boolean;
+  answeredBy?: string;
+  answeredAt?: Lamport;
+  answeredRecordId?: string;
+  optionId?: string;
+  answerText?: string;
+  /** 后到的重复回答：幂等忽略，但保留痕迹。 */
+  ignoredAnswers: Array<{ recordId: string; by: string; at: Lamport }>;
+}
+
+export interface RoomState {
+  title: string;
+  cwd?: string;
+  each: boolean;
+  seats: Seat[];
+  tasks: Task[];
+  messages: RoomMessage[];
+  asks: Ask[];
+  finished?: { by: string; at: Lamport; summary?: string };
+  /** 去重并按全序排序后实际参与折叠的记录数。 */
+  recordCount: number;
+  /** 输入里因 id 重复而被丢弃的记录数。 */
+  duplicateCount: number;
+}
+
+export function compareLamport(a: Lamport, b: Lamport): number {
+  if (a[0] !== b[0]) return a[0] - b[0];
+  return a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0;
+}
+
+export function nextLamport(records: readonly HiveRecord[]): Lamport {
+  let clock = 0;
+  let node = "";
+  for (const r of records) {
+    if (r.at[0] > clock) clock = r.at[0];
+    if (!node || r.at[1] < node) node = r.at[1];
+  }
+  return [clock + 1, node];
+}

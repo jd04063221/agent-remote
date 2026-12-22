@@ -221,6 +221,8 @@ importers:
         specifier: workspace:*
         version: link:../../protocol
 
+  packages/hive: {}
+
   packages/protocol:
     dependencies:
       zod:
