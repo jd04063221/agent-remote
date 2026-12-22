@@ -6,6 +6,9 @@ import type {
   TokenUsageBreakdown,
 } from "@agent-remote/protocol";
 import type { CustomToolHandler, LocalToolEngine } from "@agent-remote/tool-plane";
+import { DEFAULT_MAX_SUBAGENT_DEPTH, canDelegate, childDepth } from "./depth.js";
+
+export * from "./depth.js";
 
 export interface ResolvedSubagentPlan {
   blueprint: SubagentBlueprint;
@@ -26,6 +29,8 @@ export interface FederatedSubagentCall {
   profileId: string;
   model?: string;
   effort?: ThinkingEffort;
+  /** 子代理自身的委派深度（顶层主会话派生的第一个子代理为 1）。 */
+  depth?: number;
   task: string;
   pureInferenceOnly: boolean;
   readOnly: boolean;
@@ -153,6 +158,10 @@ export function registerFederatedSubagentTools(options: {
   executor: FederatedExecutor;
   usage?: TokenUsageBreakdown;
   onOffloadedUsage?: (inputTokens: number, outputTokens: number) => void;
+  /** 当前会话的委派深度，默认 0（顶层）。 */
+  depth?: number;
+  /** 允许的最大深度；<0 表示不限制，默认 DEFAULT_MAX_SUBAGENT_DEPTH。 */
+  maxDepth?: number;
 }): void {
   const resolveLiveFederated = () => {
     const all = options.getPlans ? options.getPlans() : (options.plans ?? []);
@@ -197,6 +206,16 @@ export function registerFederatedSubagentTools(options: {
           content: `Unknown federated subagent "${name}". Available: ${livePlans.map((p) => p.blueprint.name).join(", ")}`,
         };
       }
+      const depth = options.depth ?? 0;
+      const maxDepth = options.maxDepth ?? DEFAULT_MAX_SUBAGENT_DEPTH;
+      if (!canDelegate(depth, maxDepth)) {
+        return {
+          ok: false,
+          content:
+            `Subagent delegation refused: depth limit reached (${depth}/${maxDepth}). ` +
+            "Finish this subtask directly instead of delegating further.",
+        };
+      }
       const res = await options.executor({
         parentSessionId: ctx.sessionId,
         subagentName: name,
@@ -205,6 +224,7 @@ export function registerFederatedSubagentTools(options: {
         profileId: plan.profileId,
         model: plan.model,
         effort: plan.effort,
+        depth: childDepth(depth),
         task,
         pureInferenceOnly: false,
         readOnly: plan.readOnly,
