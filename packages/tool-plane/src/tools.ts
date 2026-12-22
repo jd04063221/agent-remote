@@ -3,6 +3,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { PRUNE_MARKER, pruneText, takeBytesTail } from "./prune.js";
+import { LocalSpillStore, type SpillStore } from "./spill.js";
+import { Pipeline } from "./pipeline.js";
 
 let cachedWinShell: string | undefined;
 
@@ -187,25 +190,60 @@ export interface ToolProgressEvent {
   ok?: boolean;
 }
 
+/** 一次工具调用的可变上下文，沿中间件链传递。 */
+export interface ToolRun {
+  toolName: string;
+  args: Record<string, unknown>;
+  ctx: ToolExecutionContext;
+  result: ToolCallResult;
+}
+
 export interface LocalToolEngineOptions {
   sandbox: WorkspaceSandbox;
   policy: PolicyEngine;
   onApprovalNeeded?: ApprovalCallback;
   onToolEvent?: (ev: ToolProgressEvent) => void;
+  /** 覆盖默认的 spill 存储（默认写入 ~/.config/agent-remote/spill）。 */
+  spillStore?: SpillStore;
 }
 
 export class LocalToolEngine {
   readonly sandbox: WorkspaceSandbox;
   readonly policy: PolicyEngine;
+  readonly spill: SpillStore;
   private readonly onApprovalNeeded?: ApprovalCallback;
   private readonly onToolEvent?: (ev: ToolProgressEvent) => void;
   private readonly customTools = new Map<string, CustomToolHandler>();
+  /** 工具调用的拦截链：abort → 自定义工具授权 → 执行。内置工具在自身实现里做策略校验。 */
+  private readonly toolPipeline: Pipeline<ToolRun>;
 
   constructor(options: LocalToolEngineOptions) {
     this.sandbox = options.sandbox;
     this.policy = options.policy;
     this.onApprovalNeeded = options.onApprovalNeeded;
     this.onToolEvent = options.onToolEvent;
+    this.spill = options.spillStore ?? new LocalSpillStore();
+    this.toolPipeline = new Pipeline<ToolRun>()
+      .use(async (run, next) => {
+        if (run.ctx.signal?.aborted) {
+          run.result = { ok: false, content: "Cancelled by user." };
+          return;
+        }
+        await next();
+      })
+      .use(async (run, next) => {
+        const custom = this.customTools.get(run.toolName);
+        if (!custom) return next();
+        const gate = await this.authorizeCustomTool(custom, run);
+        if (gate) {
+          run.result = gate;
+          return;
+        }
+        await next();
+      })
+      .use(async (run) => {
+        run.result = await this.invokeTool(run);
+      });
   }
 
   registerCustomTool(handler: CustomToolHandler): void {
@@ -313,6 +351,20 @@ export class LocalToolEngine {
           required: ["command"],
         },
       },
+      {
+        name: "read_spill",
+        description:
+          "Read a spilled tool output by its opaque locator (from a previous spill hint), in slices.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            locator: { type: "string", description: "Opaque locator returned by a spill hint" },
+            offset: { type: "integer", minimum: 0, default: 0 },
+            limit: { type: "integer", minimum: 1, default: 200000 },
+          },
+          required: ["locator"],
+        },
+      },
     ];
 
     const custom = Array.from(this.customTools.values()).map((h) => h.definition);
@@ -324,72 +376,61 @@ export class LocalToolEngine {
     args: Record<string, unknown>,
     ctx: ToolExecutionContext,
   ): Promise<ToolCallResult> {
-    if (ctx.signal?.aborted) {
-      return { ok: false, content: "Cancelled by user." };
-    }
-
     const summary = summarizeToolArgs(toolName, args);
     this.onToolEvent?.({ phase: "start", toolName, summary });
-    let result: ToolCallResult = { ok: false, content: "Tool failed" };
+    const run: ToolRun = { toolName, args, ctx, result: { ok: false, content: "Tool failed" } };
     try {
-      const custom = this.customTools.get(toolName);
-      if (custom) {
-        const isInternalDelegation =
-          toolName === "dispatch_subagent" || toolName === "call_remote_model";
-        const argsPreview = isInternalDelegation ? "" : formatArgsPreview(args);
-        const sessionScopeKey = isInternalDelegation
-          ? undefined
-          : crypto.createHash("sha256").update(canonicalJson(args)).digest("hex").slice(0, 16);
-        const gate = await this.enforcePolicy(
-          ctx.sessionId,
-          custom.action,
-          toolName,
-          toolName,
-          isInternalDelegation
-            ? `Invoke tool ${toolName}`
-            : `Invoke tool ${toolName} ${argsPreview}`,
-          isInternalDelegation ? undefined : { command: `${toolName}(${argsPreview})` },
-          sessionScopeKey,
-        );
-        if (gate) {
-          result = gate;
-          return result;
-        }
-        result = await custom.execute(args, ctx);
-        return result;
-      }
-
-      switch (toolName) {
-        case "read_file":
-          result = await this.readFile(args, ctx);
-          return result;
-        case "write_file":
-          result = await this.writeFile(args, ctx);
-          return result;
-        case "edit_file":
-          result = await this.editFile(args, ctx);
-          return result;
-        case "delete_file":
-          result = await this.deleteFile(args, ctx);
-          return result;
-        case "list_dir":
-          result = await this.listDir(args, ctx);
-          return result;
-        case "glob":
-          result = await this.globFiles(args, ctx);
-          return result;
-        case "grep":
-          result = await this.grepFiles(args, ctx);
-          return result;
-        case "run_command":
-          result = await this.runCommand(args, ctx);
-          return result;
-        default:
-          result = { ok: false, content: `Unknown local tool "${toolName}".` };
-          return result;
-      }
+      await this.toolPipeline.run(run);
+      return run.result;
     } finally {
-      this.onToolEvent?.({ phase: "end", toolName, summary, ok: result.ok });
+      this.onToolEvent?.({ phase: "end", toolName, summary, ok: run.result.ok });
+    }
+  }
+
+  /** 自定义工具（MCP / 委派 / 溢出读取）的统一授权。 */
+  private async authorizeCustomTool(custom: CustomToolHandler, run: ToolRun): Promise<ToolCallResult | null> {
+    const toolName = run.toolName;
+    const isInternalDelegation = toolName === "dispatch_subagent" || toolName === "call_remote_model";
+    const argsPreview = isInternalDelegation ? "" : formatArgsPreview(run.args);
+    const sessionScopeKey = isInternalDelegation
+      ? undefined
+      : crypto.createHash("sha256").update(canonicalJson(run.args)).digest("hex").slice(0, 16);
+    return this.enforcePolicy(
+      run.ctx.sessionId,
+      custom.action,
+      toolName,
+      toolName,
+      isInternalDelegation ? `Invoke tool ${toolName}` : `Invoke tool ${toolName} ${argsPreview}`,
+      isInternalDelegation ? undefined : { command: `${toolName}(${argsPreview})` },
+      sessionScopeKey,
+    );
+  }
+
+  private async invokeTool(run: ToolRun): Promise<ToolCallResult> {
+    const custom = this.customTools.get(run.toolName);
+    if (custom) return custom.execute(run.args, run.ctx);
+
+    switch (run.toolName) {
+      case "read_file":
+        return this.readFile(run.args, run.ctx);
+      case "write_file":
+        return this.writeFile(run.args, run.ctx);
+      case "edit_file":
+        return this.editFile(run.args, run.ctx);
+      case "delete_file":
+        return this.deleteFile(run.args, run.ctx);
+      case "list_dir":
+        return this.listDir(run.args, run.ctx);
+      case "glob":
+        return this.globFiles(run.args, run.ctx);
+      case "grep":
+        return this.grepFiles(run.args, run.ctx);
+      case "run_command":
+        return this.runCommand(run.args, run.ctx);
+      case "read_spill":
+        return this.readSpill(run.args, run.ctx);
+      default:
+        return { ok: false, content: `Unknown local tool "${run.toolName}".` };
     }
   }
 
@@ -467,8 +508,7 @@ export class LocalToolEngine {
     const hasRange = args.start_line !== undefined || args.end_line !== undefined;
 
     if (rawMode && !hasRange) {
-      const truncated = truncateUtf8(fullText, MAX_OUTPUT_BYTES);
-      return { ok: true, content: truncated.text };
+      return this.renderTextOutput(rel, fullText, ctx);
     }
 
     const lines = fullText.split(/\r?\n/);
@@ -476,8 +516,7 @@ export class LocalToolEngine {
     const end = Math.min(lines.length, Number(args.end_line ?? lines.length));
     if (rawMode) {
       const rawSliced = lines.slice(start - 1, end).join("\n");
-      const truncated = truncateUtf8(rawSliced, MAX_OUTPUT_BYTES);
-      return { ok: true, content: truncated.text };
+      return this.renderTextOutput(rel, rawSliced, ctx);
     }
 
     const sliced = lines
@@ -485,13 +524,63 @@ export class LocalToolEngine {
       .map((line, i) => `${start + i}: ${line}`)
       .join("\n");
 
-    const truncated = truncateUtf8(sliced, MAX_OUTPUT_BYTES);
+    return this.renderTextOutput(rel, sliced, ctx, `File: ${rel} (lines ${start}-${end} of ${lines.length})`);
+  }
+
+  /**
+   * 统一的文本出口：预算内原样返回；超预算时头尾保留（不再只截尾），
+   * 并把完整内容溢出到 spill，事件里只留预览与取回提示。
+   */
+  private renderTextOutput(
+    name: string,
+    body: string,
+    ctx: ToolExecutionContext,
+    header?: string,
+  ): ToolCallResult {
+    const pruned = pruneText(body, MAX_OUTPUT_BYTES);
+    const head = header ? `${header}\n` : "";
+    if (!pruned.wasPruned) {
+      return { ok: true, content: `${head}${body}` };
+    }
+
+    let note: string;
+    try {
+      const saved = this.spill.save({ sessionId: ctx.sessionId, name, text: body });
+      note = `\n[已省略 ${pruned.omittedBytes} 字节] ${saved.hint}`;
+    } catch {
+      note = `\n[已省略 ${pruned.omittedBytes} 字节；溢出存储不可用，请缩小读取范围后重试]`;
+    }
     return {
       ok: true,
-      content: `File: ${rel} (lines ${start}-${end} of ${lines.length})\n${truncated.text}${
-        truncated.wasTruncated ? "\n...[truncated at 64KB; request a narrower line range]" : ""
-      }`,
+      content: `${head}${pruned.text}${note}`,
+      metadata: { prunedBytes: pruned.omittedBytes },
     };
+  }
+
+  /** 读取此前溢出保存的工具输出（按码点 offset/limit 分段）。 */
+  private async readSpill(
+    args: Record<string, unknown>,
+    ctx: ToolExecutionContext,
+  ): Promise<ToolCallResult> {
+    const locator = String(args.locator ?? "").trim();
+    if (!locator) {
+      return { ok: false, content: "read_spill requires the locator returned by an earlier tool call." };
+    }
+    const base = path.basename(locator);
+    const gate = await this.enforcePolicy(ctx.sessionId, "read", "read_spill", base, `Read spill file ${base}`);
+    if (gate) return gate;
+
+    const offsetRaw = Number(args.offset ?? 0);
+    const limitRaw = Number(args.limit ?? 200_000);
+    try {
+      const text = this.spill.read(locator, {
+        offset: Number.isFinite(offsetRaw) ? offsetRaw : 0,
+        limit: Number.isFinite(limitRaw) ? limitRaw : 200_000,
+      });
+      return { ok: true, content: text };
+    } catch (err) {
+      return { ok: false, content: `read_spill failed: ${(err as Error).message}` };
+    }
   }
 
   private async writeFile(
@@ -855,7 +944,11 @@ export class LocalToolEngine {
         stdio: ["ignore", "pipe", "pipe"],
       });
 
-      let output = "";
+      // 超预算时保留头尾：头部顺序累加，尾部只留最近 tailCap 字节，模型仍能看到结论。
+      const headCap = Math.floor(MAX_OUTPUT_BYTES / 2);
+      const tailCap = MAX_OUTPUT_BYTES - headCap;
+      let head = "";
+      let tail = "";
       let truncated = false;
       let killedReason: string | undefined;
 
@@ -909,11 +1002,15 @@ export class LocalToolEngine {
         if (!text) return;
         resetIdleTimer();
         ctx.onTerminalOutput?.(text);
-        if (Buffer.byteLength(output) + Buffer.byteLength(text) > MAX_OUTPUT_BYTES) {
-          truncated = true;
+        if (!truncated && Buffer.byteLength(head, "utf8") + Buffer.byteLength(text, "utf8") <= headCap) {
+          head += text;
           return;
         }
-        output += text;
+        truncated = true;
+        tail += text;
+        if (Buffer.byteLength(tail, "utf8") > tailCap * 2) {
+          tail = takeBytesTail(tail, tailCap);
+        }
       };
 
       child.stdout?.on("data", (buf: Buffer) => appendText(stdoutDecoder.write(buf)));
@@ -938,19 +1035,22 @@ export class LocalToolEngine {
         ctx.signal?.removeEventListener("abort", onAbort);
         appendText(stdoutDecoder.end());
         appendText(stderrDecoder.end());
-        const suffix = truncated ? "\n...[output truncated at 64KB]" : "";
+        const renderedOutput = truncated ? head + PRUNE_MARKER + takeBytesTail(tail, tailCap) : head + tail;
+        const note = truncated
+          ? `\n[输出超过 ${Math.round(MAX_OUTPUT_BYTES / 1024)}KB：已保留头尾，完整输出请重定向到文件后分段读取]`
+          : "";
         if (killedReason) {
           resolve({
             ok: false,
-            content: `${killedReason}\n${output}${suffix}`,
-            metadata: { exitCode: code ?? -1 },
+            content: `${killedReason}\n${renderedOutput}${note}`,
+            metadata: { exitCode: code ?? -1, truncated },
           });
           return;
         }
         resolve({
           ok: code === 0,
-          content: `Exit code: ${code ?? -1}\n${output}${suffix}`,
-          metadata: { exitCode: code ?? -1 },
+          content: `Exit code: ${code ?? -1}\n${renderedOutput}${note}`,
+          metadata: { exitCode: code ?? -1, truncated },
         });
       });
     });
@@ -1000,18 +1100,4 @@ function globToRegExpSource(pattern: string): string {
     .replace(/__DOUBLE_STAR_SLASH__/g, "(?:.*/)?")
     .replace(/__DOUBLE_STAR__/g, ".*");
   return `^${escaped}$`;
-}
-
-function truncateUtf8(text: string, maxBytes: number): { text: string; wasTruncated: boolean } {
-  const buf = Buffer.from(text, "utf8");
-  if (buf.byteLength <= maxBytes) return { text, wasTruncated: false };
-  // Back off if maxBytes splits a multi-byte UTF-8 sequence (continuation bytes 10xxxxxx)
-  let end = maxBytes;
-  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
-    end--;
-  }
-  return {
-    text: buf.subarray(0, end).toString("utf8"),
-    wasTruncated: true,
-  };
 }
