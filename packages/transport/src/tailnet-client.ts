@@ -90,6 +90,10 @@ export interface NodeProbeResult {
   arch: string;
   activeSessions: number;
   maxSessions: number;
+  /** 节点协议版本；旧节点缺省视为 1。 */
+  protocolVersion?: number;
+  /** 能力位（值为 1 表示支持）。新增名字旧客户端可忽略，已有名字不改含义。 */
+  features?: Record<string, number>;
   agents: Array<{
     agent: string;
     binary: string;

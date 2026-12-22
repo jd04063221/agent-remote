@@ -65,6 +65,10 @@ type ProbeResPayload struct {
 	ActiveSessions int              `json:"activeSessions"`
 	MaxSessions    int              `json:"maxSessions"`
 	Agents         []AgentProbeItem `json:"agents"`
+	// ProtocolVersion / Features 是增量字段：旧 Hub 忽略，新 Hub 用它做能力协商。
+	// 缺失时按 ProtocolVersion=1、无附加能力处理。
+	ProtocolVersion int            `json:"protocolVersion,omitempty"`
+	Features        map[string]int `json:"features,omitempty"`
 }
 
 type CatalogReqPayload struct {

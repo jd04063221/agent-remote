@@ -253,12 +253,19 @@ func RunHostProbe(ctx context.Context, activeSessions, maxSessions int) protocol
 	wg.Wait()
 
 	return protocol.ProbeResPayload{
-		Hostname:       hostname,
-		OS:             runtime.GOOS,
-		Arch:           runtime.GOARCH,
-		ActiveSessions: activeSessions,
-		MaxSessions:    maxSessions,
-		Agents:         agents,
+		Hostname:        hostname,
+		OS:              runtime.GOOS,
+		Arch:            runtime.GOARCH,
+		ActiveSessions:  activeSessions,
+		MaxSessions:     maxSessions,
+		Agents:          agents,
+		ProtocolVersion: protocol.WireProtocolVersion,
+		Features: map[string]int{
+			// 能力位：值为 1 表示支持。新增名字旧客户端可忽略，已有名字不改含义。
+			"sessionResume": 1,
+			"mcpBridge":     1,
+			"detachedTtl":   1,
+		},
 	}
 }
 

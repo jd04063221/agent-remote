@@ -20,6 +20,8 @@ export interface HostState {
     hostname: string;
     os: string;
     arch: string;
+    protocolVersion?: number;
+    features?: Record<string, number>;
     agents: Array<{
       agent: string;
       binary: string;
