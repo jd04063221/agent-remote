@@ -60,7 +60,31 @@ export function defaultSpillRoot(): string {
 }
 
 function safeSegment(value: string | undefined, fallback: string): string {
-  const cleaned = (value ?? "").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+  const raw = (value ?? "").slice(0, 256);
+  let collapsed = "";
+  let inUnsafe = false;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    const safe =
+      (c >= 0x30 && c <= 0x39) ||
+      (c >= 0x41 && c <= 0x5a) ||
+      (c >= 0x61 && c <= 0x7a) ||
+      c === 0x2e ||
+      c === 0x5f ||
+      c === 0x2d;
+    if (safe) {
+      collapsed += raw[i]!;
+      inUnsafe = false;
+    } else if (!inUnsafe) {
+      collapsed += "-";
+      inUnsafe = true;
+    }
+  }
+  let start = 0;
+  while (start < collapsed.length && collapsed.charCodeAt(start) === 0x2d) start++;
+  let end = collapsed.length;
+  while (end > start && collapsed.charCodeAt(end - 1) === 0x2d) end--;
+  const cleaned = collapsed.slice(start, end).slice(0, 40);
   return cleaned || fallback;
 }
 

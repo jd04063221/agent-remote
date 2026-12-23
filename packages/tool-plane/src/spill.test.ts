@@ -102,4 +102,13 @@ describe("LocalSpillStore", () => {
     }
     expect(() => store.read(link)).toThrow(/symlink|escapes/);
   });
+
+  it("sanitizes long dash-only names in linear time and falls back cleanly", () => {
+    const saved = store.save({ sessionId: "s1", name: "-".repeat(50_000), text: "x".repeat(5_000) });
+    expect(path.basename(saved.locator)).toMatch(/-output\.txt$/);
+    expect(store.read(saved.locator, { sessionId: "s1" }).length).toBe(5_000);
+
+    const mixed = store.save({ sessionId: "s1", name: "  foo/bar:baz!  ", text: "ok" });
+    expect(path.basename(mixed.locator)).toMatch(/-foo-bar-baz\.txt$/);
+  });
 });
