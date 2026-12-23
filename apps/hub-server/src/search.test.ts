@@ -72,5 +72,21 @@ describe("hub session search (FTS5)", () => {
   it("normalizes free text into a quoted FTS query", () => {
     expect(toFtsQuery('  foo "bar"  ')).toBe('"foo" """bar"""');
     expect(toFtsQuery("   ")).toBe("");
+    expect(toFtsQuery("重构auth")).toBe('"重 构 auth"');
+  });
+
+  it("matches mixed CJK and ASCII terms and supports filtering and pagination", () => {
+    store.appendEvent("thr_a", "user_message", { text: "请重构auth模块" });
+    store.appendEvent("thr_a", "text_delta", { text: "已完成auth中间件重构" });
+    store.appendEvent("thr_b", "user_message", { text: "重构auth测试" });
+
+    expect(store.searchEvents("重构auth").length).toBeGreaterThanOrEqual(2);
+    expect(store.searchEvents("重构auth", { threadId: "thr_b" })).toHaveLength(1);
+    expect(store.searchEvents("auth", { threadId: "thr_a", kind: "text_delta" })).toHaveLength(1);
+    const page1 = store.searchEvents("auth", { limit: 1, offset: 0 });
+    const page2 = store.searchEvents("auth", { limit: 1, offset: 1 });
+    expect(page1).toHaveLength(1);
+    expect(page2).toHaveLength(1);
+    expect(page1[0]?.eventId).not.toBe(page2[0]?.eventId);
   });
 });

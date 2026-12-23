@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import readline from "node:readline/promises";
-import { formatLocalHistoryContext } from "@agent-remote/core";
+import { compactHistory, formatLocalHistoryContext } from "@agent-remote/core";
 import {
   attachDriverSession,
   buildSpawnSpecForAgent,
@@ -47,6 +47,8 @@ export interface ChatSlashAction {
     | "quota"
     | "usage"
     | "history"
+    | "search"
+    | "compact"
     | "threads"
     | "diff"
     | "exit"
@@ -76,6 +78,10 @@ export function parseChatSlashCommand(input: string): ChatSlashAction | null {
       return { kind: "usage" };
     case "history":
       return { kind: "history" };
+    case "search":
+      return { kind: "search", arg };
+    case "compact":
+      return { kind: "compact" };
     case "threads":
       return { kind: "threads" };
     case "diff":
@@ -432,6 +438,8 @@ export async function runInteractiveChat(options: InteractiveChatOptions): Promi
               "/quota            Query remote remaining quota / balance (incl. live Codex RPC)",
               "/usage            Show exact/estimated token usage for this thread",
               "/history          Show locally saved transcript for this thread",
+              "/search <query>   Full-text search saved thread events (FTS5)",
+              "/compact          Preview non-LLM compaction stats for this thread",
               "/threads          List recent threads saved in local SQLite (shared with Web UI)",
               "/diff             Show local git diff",
               "/exit             Quit session",
@@ -528,6 +536,35 @@ export async function runInteractiveChat(options: InteractiveChatOptions): Promi
             for (const t of turns) {
               const label = t.role === "user" ? `${ANSI.cyan}You:${ANSI.reset}` : `${ANSI.green}Agent:${ANSI.reset}`;
               console.log(`${label} ${t.text}\n`);
+            }
+          }
+          continue;
+        }
+        if (slash.kind === "search") {
+          if (!store) {
+            console.log("(No local SQLite store attached)");
+          } else if (!slash.arg) {
+            console.log("Usage: /search <query>");
+          } else {
+            const hits = store.searchEvents(slash.arg, { limit: 15 });
+            if (hits.length === 0) console.log(`No matches for "${slash.arg}".`);
+            for (const h of hits) {
+              console.log(`${ANSI.cyan}[${h.threadId} #${h.eventId} ${h.kind}]${ANSI.reset} ${h.snippet}`);
+            }
+          }
+          continue;
+        }
+        if (slash.kind === "compact") {
+          if (!thread || !store) {
+            console.log("(No local SQLite store attached)");
+          } else {
+            const turns = collapseEventsToTurns(store.listEvents(thread.id));
+            const out = compactHistory(turns);
+            console.log(
+              `Compaction preview: ${turns.length} turns -> kept ${out.turns.length} tail, replaced ${out.replacedTurns} turns (saved ${out.omittedChars} chars).`,
+            );
+            if (out.summary) {
+              console.log(`${ANSI.dim}${out.summary}${ANSI.reset}`);
             }
           }
           continue;

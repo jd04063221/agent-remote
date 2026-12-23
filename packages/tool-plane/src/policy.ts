@@ -445,6 +445,20 @@ export class PolicyEngine {
         signature,
       };
     }
+    if (
+      action === "mcp" &&
+      (target === "peers" ||
+        target === "send" ||
+        target === "wait" ||
+        target === "read" ||
+        target === "work")
+    ) {
+      return {
+        decision: "allow",
+        reason: "Hive room coordination (each seat's local tools enforce their own sandbox & policy)",
+        signature,
+      };
+    }
     if (this.mode === "workspace-full" || this.mode === "full-access") {
       return {
         decision: "allow",

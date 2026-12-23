@@ -418,7 +418,24 @@ ar exec --endpoint wss://<host>.ts.net/v1/ws \
   - **本地重启 Hub 或切换终端/网页**：系统优先使用保存的 `remote_session_id` 调用各 Agent 的原生恢复能力（`session/load` / `--resume` / `thread/resume`）；若远端不支持或会话已过期，则自动从本地 SQLite 读取历史对话拼装上下文回填，确保不断片。
 - **远端无痕模式（Remote Incognito）**：
   - 启用方式：`config.toml` 设置 `ephemeral_remote = true`、CLI 加 `--ephemeral` / `--incognito`、或 Web 新建线程勾选 **Remote incognito**。
-  - 效果：对 **Antigravity**（`--gemini-dir` 软链隔离）、**OpenCode**（`XDG_DATA_HOME` 隔离）、**Claude**（`--no-session-persistence`）与 **Codex**（`-c ephemeral=true`）实现完整远端对话历史隔离，不记录远端 `remote_session_id`，所有历史仅留在你本机 SQLite 并在下次重启时通过本地回填恢复上下文；对于缺乏原生无痕参数的 **Gemini / Kiro / Factory Droid**，仅隔离会话临时工作目录（Web 新建线程时也会给出对应提示）。
+  - 效果：对 **Antigravity**（`--gemini-dir` 软链隔离）、**OpenCode**（`XDG_DATA_HOME` 隔离）、**Claude**（`--no-session-persistence`）与 **Codex**（`-c ephemeral=true`）实现完整远端对话历史隔离，不记录远端 `remote_session_id`，所有历史仅留在你本机 SQLite 并在下次重启时通过本地回填恢复上下文（超出预算时由无 LLM `compactHistory` 将早期轮次压为结论行摘要，可通过 `config.toml` 的 `[compaction]` 调整）；对于缺乏原生无痕参数的 **Gemini / Kiro / Factory Droid**，仅隔离会话临时工作目录（Web 新建线程时也会给出对应提示）。
+
+---
+
+## 8.1 Hive 多 Agent 协作群与 FTS5 全文检索
+
+- **Hive 协作群**：在 Web 左侧栏点击 **+ 建群**（或在任意线程顶栏选择「叫人看看 / Second Look」），即可拉起多个席位（支持「协同分工」与「各想各的」两种模式）。
+  - 席位绑定独立线程与权限模式（可在席位栏随时热切 `seatMode`），通过 `@席位名` 定向唤醒对应 Agent，空闲席位不消耗额度；
+  - 内置 60 轮无人工介入自动暂停保护（可按群调整 `relayBudget`）与 20 次提问树防环预算；
+  - 群记录以 append-only 方式存入 SQLite（`hive_rooms` / `hive_room_records`），支持时间回放滑块与命令行查看：
+    ```bash
+    ar hive list
+    ar hive show <roomId>
+    ```
+  - 代理侧通过绑定调用方身份的 MCP 工具（`peers` / `send` / `wait` / `read` / `work`）协作并上报任务 `report` 与经主机校验的 `madeFiles`。
+- **FTS5 全文检索**：Web 左上角搜索框、`ar search "<query>" [--thread <id>] [--kind <kind>] [--limit 20] [--offset 0]`、`ar chat` 中的 `/search <query>` 以及鉴权接口 `GET /api/search` 共用支持中英文混合分词的 FTS5 索引。
+- **输出保留与 Spill 隔离**：大工具输出自动头尾保留并写入按会话摘要隔离的 `LocalSpillStore`（`0700`/`0600`），模型通过 `read_spill` 分段取回；线程删除时自动清理，Hub 启动时按 `tool_plane.spill_ttl_hours` 清扫过期目录。
+- **扩展配置项（`config.toml`）**：可选配置 `[hive]`（`enabled` / `max_seats` / `room_budget` / `ask_budget` / `room_ttl_days`）、`[compaction]`（`max_chars` / `keep_tail` / `summary_max_chars`）、`[tool_plane]`（`spill_ttl_hours`）及 `hub.max_subagent_depth`（默认 `2`）。
 
 ---
 

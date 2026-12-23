@@ -27,6 +27,7 @@
   "dependencies": {
     "@agent-remote/protocol": "workspace:*",
     "@agent-remote/core": "workspace:*",
+    "@agent-remote/hive": "workspace:*",
     "@agent-remote/tool-plane": "workspace:*",
     "@agent-remote/transport": "workspace:*",
     "@agent-remote/acp-server": "workspace:*",

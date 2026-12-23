@@ -4,6 +4,24 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增（Added）
+- **完整 Hive 多 Agent 协作群模式（对标 `dsh-Go`）**：
+  - `@agent-remote/hive`：新增 append-only `Feed`（`k`/`x` 压缩、`epoch`/`mark` 分叉校验、UTF-8 字节预算）、5 帧多跳节点 `HiveNode`（BFS 双向名片路由、崩溃安全 journal 去重、冲突节点退役、分级流控与多读者 `#ackCopy`）、双语主题席位命名与 `@mention` 解析（`names.ts`）、`AskTreeBudget`（20 次提问上限、跨机借出与环检测）和 `RoomRelayBudget`（默认 60 轮自动暂停）。
+  - **跨语言 Go 对拍**：新增 `apps/remote-node/internal/hive/room.go` 与 `room_test.go`（零外部依赖，直接运行共享语料 `packages/hive/src/fixtures/room-conformance.json` 的全部 12 组一致性用例与随机排列不变性测试）；`probe` 能力位新增 `"hive": 1`。
+  - **Hub 运行时与 API**：`HubStore` 新增 `hive_rooms` / `hive_room_records` 表与 30 天 TTL 清理；新增 `HiveRoomManager` 与 REST 接口（`/api/hive/rooms*`、`/api/hive/second-look`、`/api/hive/frames`）以及绑定调用方身份的 5 个 MCP 协作工具（`peers`、`send`、`wait`、`read`、`work`）。
+  - **Web 工作台与 CLI**：Web 新增侧栏 FTS5 搜索、主机 `probe.protocolVersion` / `features` 标签、Hive 协作群建群弹窗、群席位栏（`seatMode` 热切、`@mention` 快捷插入、跳转底层会话）、群聊/交互式 `Ask` 卡片、时间回放滑块、任务看板与单线程「叫人看看」（Second Look）；CLI 新增 `ar search`、`ar hive list|show`、`ar doctor` 协议与能力位输出，以及 `ar chat` 的 `/search` 与 `/compact`。
+  - **配置项**：`config.toml` 新增 `[hive]`、`[compaction]`、`[tool_plane]` 与 `hub.max_subagent_depth`（全部向后兼容、带默认值）。
+
+### 修复与加固（Fixed & Security）
+- **修复 `@agent-remote/hive` 房间折叠器算法缺陷**：将扁平 `base` 分组改为与 `dsh-Go` 一致的因果链 DFS `follow()` 叠加折叠（保留未重复字段、隔离 `on` 环与非法状态、非胜出分支 `done` 写入 `others`）；修复 `compareRecords` 全序比较、`nextLamport(records, node)`、早到 `answer` 绑定、`seat` 先占先得、`open` 首条标题冻结、`seat: null` 清空与 `report` 深拷贝。
+- **加固 `tool-plane` 输出保留与 Spill 生命周期**：`LocalSpillStore` 强制按 `sessionId` 摘要隔离读取、支持 >512KB UTF-8 码点安全分段读取、修正取回提示仅使用 `read_spill`、新增 `deleteSession` 与 `pruneStale`；`list_dir`/`glob`/`grep`/`run_command`（4MiB 捕获上限）全面接入 spill 与头尾保留；`read_spill` 送审目标改为 `spill:<basename>`；线程删除时自动清理 spill 目录。
+- **修复 `subagent-orchestrator` 委派深度**：`call_remote_model` 补充 `canDelegate` 深度上限校验并传递 `depth`；`threads` 表新增 `depth` 列并在 `ensureRuntime` 接入 `resolveDepth`。
+- **修复 `compaction` 码点安全与子代理结论保留**：`firstLine` 改为 Unicode 码点安全截断，`formatLocalHistoryContext` 接入配置预算并保留子代理首行结论。
+- **修复 `transport` 协议版本检查**：`TailnetDirectClient.probe()` 校验 `probe.protocolVersion` 并导出 `hasNodeFeature` 辅助函数。
+- **修复 FTS5 全文检索**：修复中英文混合词（如 `"重构auth"`）查询拆分不匹配索引的 bug；`deleteThread` 改为 `BEGIN IMMEDIATE` 事务保证主表与 FTS 同步；`/api/search` 新增 `threadId`、`kind`、`offset` 过滤分页；记录 FTS 异常日志而非静默吞错。
+
 ## [0.1.5-e] - 2026-12-01
 
 ### 安全修复（Security）

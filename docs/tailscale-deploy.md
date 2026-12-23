@@ -199,7 +199,7 @@ curl -s https://<你的主机名>.<你的tailnet>.ts.net/healthz && echo
 ```bash
 ENDPOINT="wss://<你的主机名>.<你的tailnet>.ts.net/v1/ws"
 
-# 1. 检查节点延迟（RTT）与远端已安装的 7 款 Agent CLI
+# 1. 检查节点延迟（RTT）、协议版本、能力位（features）与远端已安装的 7 款 Agent CLI
 ar doctor --endpoint "$ENDPOINT"
 
 # 2. 实时拉取远端可用模型与思考档位

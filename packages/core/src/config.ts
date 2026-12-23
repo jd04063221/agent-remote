@@ -62,6 +62,28 @@ export const AgentRemoteConfigSchema = z.object({
       default_profile: z.string().optional(),
       db_path: z.string().optional(),
       ephemeral_remote: z.boolean().default(false),
+      max_subagent_depth: z.number().int().min(-1).max(16).default(2),
+    })
+    .prefault({}),
+  hive: z
+    .object({
+      enabled: z.boolean().default(true),
+      max_seats: z.number().int().min(1).max(32).default(16),
+      room_budget: z.number().int().min(1).max(500).default(60),
+      ask_budget: z.number().int().min(1).max(100).default(20),
+      room_ttl_days: z.number().int().min(1).max(365).default(30),
+    })
+    .prefault({}),
+  compaction: z
+    .object({
+      max_chars: z.number().int().positive().default(24_000),
+      keep_tail: z.number().int().min(2).max(100).default(10),
+      summary_max_chars: z.number().int().positive().default(2_000),
+    })
+    .prefault({}),
+  tool_plane: z
+    .object({
+      spill_ttl_hours: z.number().int().min(1).max(720).default(24),
     })
     .prefault({}),
   hosts: z.record(z.string(), HostEntrySchema).default({}),
@@ -112,6 +134,9 @@ export function loadAgentRemoteConfig(options?: {
       const proj = parseConfigToml(fs.readFileSync(projPath, "utf8"));
       merged = {
         hub: { ...merged.hub, ...proj.hub },
+        hive: { ...merged.hive, ...proj.hive },
+        compaction: { ...merged.compaction, ...proj.compaction },
+        tool_plane: { ...merged.tool_plane, ...proj.tool_plane },
         hosts: { ...merged.hosts, ...proj.hosts },
         profiles: { ...merged.profiles, ...proj.profiles },
         subagents: { ...merged.subagents, ...proj.subagents },

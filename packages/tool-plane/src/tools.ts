@@ -135,6 +135,7 @@ function summarizeToolArgs(toolName: string, args: Record<string, unknown>): str
 }
 
 const MAX_OUTPUT_BYTES = 64 * 1024;
+const MAX_SPILL_CAPTURE_BYTES = 4 * 1024 * 1024;
 /**
  * Wall-clock budget for one `glob` / `grep` call, enforced by terminating the matcher worker.
  * `AGENT_REMOTE_SEARCH_BUDGET_MS` lets operators and tests shorten it (clamped to 1s..60s).
@@ -567,13 +568,14 @@ export class LocalToolEngine {
       return { ok: false, content: "read_spill requires the locator returned by an earlier tool call." };
     }
     const base = path.basename(locator);
-    const gate = await this.enforcePolicy(ctx.sessionId, "read", "read_spill", base, `Read spill file ${base}`);
+    const gate = await this.enforcePolicy(ctx.sessionId, "read", "read_spill", `spill:${base}`, `Read spill file ${base}`);
     if (gate) return gate;
 
     const offsetRaw = Number(args.offset ?? 0);
     const limitRaw = Number(args.limit ?? 200_000);
     try {
       const text = this.spill.read(locator, {
+        sessionId: ctx.sessionId,
         offset: Number.isFinite(offsetRaw) ? offsetRaw : 0,
         limit: Number.isFinite(limitRaw) ? limitRaw : 200_000,
       });
@@ -740,7 +742,7 @@ export class LocalToolEngine {
       .slice(0, maxEntries)
       .map((e) => (e.isDirectory() ? `${e.name}/` : e.name));
 
-    return { ok: true, content: entries.join("\n") || "(empty directory)" };
+    return this.renderTextOutput("list_dir", entries.join("\n") || "(empty directory)", ctx);
   }
 
   private async globFiles(
@@ -785,13 +787,11 @@ export class LocalToolEngine {
       );
       const matches = outcome.matched.map((i) => candidates[i]!);
       const body = matches.join("\n") || "(no matches)";
-      return {
-        ok: true,
-        content:
-          outcome.timedOut || truncated
-            ? `${body}\n...[search budget reached; narrow the glob pattern]`
-            : body,
-      };
+      const rendered =
+        outcome.timedOut || truncated
+          ? `${body}\n...[search budget reached; narrow the glob pattern]`
+          : body;
+      return this.renderTextOutput("glob", rendered, ctx);
     } finally {
       matcher.dispose();
     }
@@ -901,12 +901,10 @@ export class LocalToolEngine {
       }
 
       const body = hits.join("\n") || "(no matches)";
-      return {
-        ok: true,
-        content: timedOut
-          ? `${body}\n...[search time budget reached; narrow path or pattern]`
-          : body,
-      };
+      const rendered = timedOut
+        ? `${body}\n...[search time budget reached; narrow path or pattern]`
+        : body;
+      return this.renderTextOutput("grep", rendered, ctx);
     } finally {
       matcher.dispose();
     }
@@ -944,11 +942,14 @@ export class LocalToolEngine {
         stdio: ["ignore", "pipe", "pipe"],
       });
 
-      // 超预算时保留头尾：头部顺序累加，尾部只留最近 tailCap 字节，模型仍能看到结论。
+      // 超预算时保留头尾：头部顺序累加，尾部只留最近 tailCap 字节，同时在 4 MiB 上限内留存完整输出到 spill。
       const headCap = Math.floor(MAX_OUTPUT_BYTES / 2);
       const tailCap = MAX_OUTPUT_BYTES - headCap;
       let head = "";
       let tail = "";
+      let spillCapture = "";
+      let spillCaptureBytes = 0;
+      let spillOverflow = false;
       let truncated = false;
       let killedReason: string | undefined;
 
@@ -1002,7 +1003,17 @@ export class LocalToolEngine {
         if (!text) return;
         resetIdleTimer();
         ctx.onTerminalOutput?.(text);
-        if (!truncated && Buffer.byteLength(head, "utf8") + Buffer.byteLength(text, "utf8") <= headCap) {
+        const textBytes = Buffer.byteLength(text, "utf8");
+        if (!spillOverflow) {
+          if (spillCaptureBytes + textBytes <= MAX_SPILL_CAPTURE_BYTES) {
+            spillCapture += text;
+            spillCaptureBytes += textBytes;
+          } else {
+            spillOverflow = true;
+            spillCapture = "";
+          }
+        }
+        if (!truncated && Buffer.byteLength(head, "utf8") + textBytes <= headCap) {
           head += text;
           return;
         }
@@ -1036,9 +1047,23 @@ export class LocalToolEngine {
         appendText(stdoutDecoder.end());
         appendText(stderrDecoder.end());
         const renderedOutput = truncated ? head + PRUNE_MARKER + takeBytesTail(tail, tailCap) : head + tail;
-        const note = truncated
-          ? `\n[输出超过 ${Math.round(MAX_OUTPUT_BYTES / 1024)}KB：已保留头尾，完整输出请重定向到文件后分段读取]`
-          : "";
+        let note = "";
+        if (truncated) {
+          if (!spillOverflow && spillCapture) {
+            try {
+              const saved = this.spill.save({
+                sessionId: ctx.sessionId,
+                name: "run_command",
+                text: spillCapture,
+              });
+              note = `\n[输出超过 ${Math.round(MAX_OUTPUT_BYTES / 1024)}KB：已保留头尾] ${saved.hint}`;
+            } catch {
+              note = `\n[输出超过 ${Math.round(MAX_OUTPUT_BYTES / 1024)}KB：已保留头尾；溢出存储不可用，请重定向到文件后分段读取]`;
+            }
+          } else {
+            note = `\n[输出超过 ${Math.round(MAX_SPILL_CAPTURE_BYTES / (1024 * 1024))}MB：已保留头尾，完整输出请重定向到文件后分段读取]`;
+          }
+        }
         if (killedReason) {
           resolve({
             ok: false,

@@ -10,6 +10,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { takeBytesHead } from "./prune.js";
 
 export interface SpillSaveInput {
   /** 会话标识，仅用于分目录（内部做 SHA-256 摘要，不落明文）。 */
@@ -28,6 +29,8 @@ export interface SpillSaveResult {
 }
 
 export interface SpillReadOptions {
+  /** 调用方会话标识：提供时强制限制只能读取本会话的 spill 文件。 */
+  sessionId?: string;
   /** 起始字符偏移（按 Unicode 码点计），默认 0。 */
   offset?: number;
   /** 本次最多返回的字符数，默认 200000。 */
@@ -38,10 +41,17 @@ export interface SpillStore {
   readonly root: string;
   save(input: SpillSaveInput): SpillSaveResult;
   read(locator: string, options?: SpillReadOptions): string;
+  deleteSession(sessionId: string): void;
+  pruneStale(maxAgeMs?: number): number;
 }
 
 const DEFAULT_READ_LIMIT = 200_000;
 const MAX_READ_BYTES = 512 * 1024;
+const DEFAULT_SPILL_TTL_MS = 24 * 3600_000;
+
+export function spillSessionDigest(sessionId: string): string {
+  return crypto.createHash("sha256").update(sessionId).digest("hex").slice(0, 16);
+}
 
 export function defaultSpillRoot(): string {
   const override = process.env.AGENT_REMOTE_SPILL_DIR?.trim();
@@ -84,8 +94,7 @@ export class LocalSpillStore implements SpillStore {
     const text = input.text ?? "";
     const bytes = Buffer.byteLength(text, "utf8");
     this.ensureDir(this.root);
-    const sessionDigest = crypto.createHash("sha256").update(input.sessionId).digest("hex").slice(0, 16);
-    const sessionDir = path.join(this.root, "session-" + sessionDigest);
+    const sessionDir = path.join(this.root, "session-" + spillSessionDigest(input.sessionId));
     this.ensureDir(sessionDir);
 
     const name = safeSegment(input.name, "output");
@@ -109,7 +118,7 @@ export class LocalSpillStore implements SpillStore {
     return {
       locator: file,
       bytes,
-      hint: "完整输出已溢出到 " + path.basename(file) + "（" + bytes + " 字节）。用 read_spill 按 offset/limit 分段读取，或直接用 read_file 读取该 locator。",
+      hint: `完整输出已溢出（${bytes} 字节）。请调用 read_spill 工具并传入 locator="${file}" 以及 offset/limit 分段读取。`,
     };
   }
 
@@ -134,11 +143,60 @@ export class LocalSpillStore implements SpillStore {
       throw new Error("spill: resolved path escapes the spill root");
     }
 
-    const raw = fs.readFileSync(realFile);
-    const text = raw.subarray(0, MAX_READ_BYTES).toString("utf8");
+    if (options?.sessionId !== undefined) {
+      const expectedDir = path.join(realRoot, "session-" + spillSessionDigest(options.sessionId));
+      const relSession = path.relative(expectedDir, realFile);
+      if (relSession === "" || relSession.startsWith("..") || path.isAbsolute(relSession)) {
+        throw new Error("spill: locator belongs to a different session");
+      }
+    }
+
+    // 先按 UTF-8 读取并按 Unicode 码点切片，保证超过 512KB 的偏移仍可取回且不拆分多字节字符。
+    const text = fs.readFileSync(realFile, "utf8");
     const chars = Array.from(text);
     const offset = Math.max(0, Math.floor(options?.offset ?? 0));
-    const limit = Math.max(1, Math.floor(options?.limit ?? DEFAULT_READ_LIMIT));
-    return chars.slice(offset, offset + limit).join("");
+    const rawLimit = Math.floor(options?.limit ?? DEFAULT_READ_LIMIT);
+    const limit = Math.max(1, Math.min(DEFAULT_READ_LIMIT, rawLimit));
+    const sliced = chars.slice(offset, offset + limit).join("");
+    return takeBytesHead(sliced, MAX_READ_BYTES);
+  }
+
+  deleteSession(sessionId: string): void {
+    if (!sessionId) return;
+    const sessionDir = path.join(this.root, "session-" + spillSessionDigest(sessionId));
+    try {
+      this.assertInsideRoot(sessionDir);
+      fs.rmSync(sessionDir, { recursive: true, force: true });
+    } catch {
+      // 清理失败不应阻塞线程/会话删除。
+    }
+  }
+
+  pruneStale(maxAgeMs = DEFAULT_SPILL_TTL_MS): number {
+    if (!fs.existsSync(this.root)) return 0;
+    const cutoff = Date.now() - Math.max(0, maxAgeMs);
+    let removed = 0;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(this.root, { withFileTypes: true });
+    } catch {
+      return 0;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !/^session-[0-9a-f]{16}$/.test(entry.name)) continue;
+      const dir = path.join(this.root, entry.name);
+      try {
+        const stat = fs.lstatSync(dir);
+        if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
+        if (stat.mtimeMs < cutoff) {
+          this.assertInsideRoot(dir);
+          fs.rmSync(dir, { recursive: true, force: true });
+          removed++;
+        }
+      } catch {
+        // 忽略单个过期目录清理异常。
+      }
+    }
+    return removed;
   }
 }

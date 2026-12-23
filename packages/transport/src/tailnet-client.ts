@@ -84,6 +84,15 @@ export interface NodeHelloAck {
 /** Wire protocol version this client speaks; must match `protocol.WireProtocolVersion` in Go. */
 export const WIRE_PROTOCOL_VERSION = 1;
 
+/** Returns true when a probed remote node advertises a capability bit with value >= 1. */
+export function hasNodeFeature(
+  probe: Pick<NodeProbeResult, "features"> | null | undefined,
+  feature: string,
+): boolean {
+  if (!probe?.features) return false;
+  return Number(probe.features[feature] ?? 0) >= 1;
+}
+
 export interface NodeProbeResult {
   hostname: string;
   os: string;
@@ -522,7 +531,19 @@ export class TailnetDirectClient extends EventEmitter {
 
   async probe(): Promise<NodeProbeResult> {
     const frame = await this.requestControl({ ch: 0, type: "probe_req" });
-    return frame.payload as NodeProbeResult;
+    const res = frame.payload as NodeProbeResult;
+    if (res && res.protocolVersion !== undefined) {
+      const nodeProtocol = Number(res.protocolVersion);
+      if (Number.isFinite(nodeProtocol) && nodeProtocol !== WIRE_PROTOCOL_VERSION) {
+        this.emit("protocol_mismatch", {
+          hostId: this.hostId,
+          nodeVersion: this.helloAck?.nodeVersion,
+          nodeProtocolVersion: nodeProtocol,
+          clientProtocolVersion: WIRE_PROTOCOL_VERSION,
+        });
+      }
+    }
+    return res;
   }
 
   async discoverCatalogRaw(agent: string, binary?: string): Promise<{ rawOutput: string; error?: string }> {

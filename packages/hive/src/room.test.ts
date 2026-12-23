@@ -2,8 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { reduceRoom, stableStringify } from "./room.js";
-import type { HiveRecord, RoomState } from "./types.js";
+import { RoomLog, readyTasks, reduceRoom, stableStringify } from "./room.js";
+import { nextLamport, type HiveRecord, type RoomState } from "./types.js";
 
 interface Assertion {
   path: string;
@@ -25,13 +25,12 @@ const fixture = JSON.parse(
 function readPath(state: RoomState, dotted: string): unknown {
   let cur: unknown = state;
   for (const key of dotted.split("/")) {
-    if (cur === null || cur === undefined) return undefined;
+    if (cur === null || cur === undefined) return null;
     cur = (cur as Record<string, unknown>)[key];
   }
-  return cur;
+  return cur === undefined ? null : cur;
 }
 
-/** 确定性伪随机（mulberry32），保证每次跑的置换序列一致、失败可复现。 */
 function rng(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
@@ -67,7 +66,7 @@ describe("room conformance corpus", () => {
   }
 });
 
-describe("reduceRoom determinism", () => {
+describe("reduceRoom determinism & helpers", () => {
   it("is invariant to delivery order", () => {
     for (const testCase of fixture.cases) {
       const base = stableStringify(reduceRoom(testCase.records));
@@ -95,7 +94,15 @@ describe("reduceRoom determinism", () => {
   it("folds a task change even when its add record was lost", () => {
     const state = reduceRoom([
       { id: "r1", at: [1, "n"], time: "t", by: "human", type: "open", title: "丢包" },
-      { id: "r2", at: [2, "n"], time: "t", by: "s1", type: "task", taskId: "ghost", change: { state: "doing", stepIndex: 2 } },
+      {
+        id: "r2",
+        at: [2, "n"],
+        time: "t",
+        by: "s1",
+        type: "task",
+        taskId: "ghost",
+        change: { state: "doing", stepIndex: 2 },
+      },
     ]);
     expect(state.tasks).toHaveLength(1);
     expect(state.tasks[0]?.id).toBe("ghost");
@@ -118,5 +125,42 @@ describe("reduceRoom determinism", () => {
       { id: "r2", at: [2, "n"], time: "t", by: "human", type: "answer", askId: "nope", optionId: "x" },
     ]);
     expect(state.asks).toEqual([]);
+  });
+
+  it("uses caller node id in nextLamport and supports untilClock replay & readyTasks", () => {
+    const log = new RoomLog("hub-1");
+    const r1 = log.draft({ by: "human", type: "open", title: "Replay" });
+    log.know(r1);
+    const r2 = log.draft({ by: "human", type: "add", task: { id: "t1", title: "First" } });
+    log.know(r2);
+    const r3 = log.draft({ by: "human", type: "add", task: { id: "t2", title: "Second", needs: ["t1"] } });
+    log.know(r3);
+    expect(nextLamport(log.all(), "node-z")).toEqual([4, "node-z"]);
+    expect(readyTasks(log.state()).map((t) => t.id)).toEqual(["t1"]);
+
+    const r4 = log.draft({ by: "s1", type: "task", taskId: "t1", on: r2.id, change: { state: "done" } });
+    log.know(r4);
+    expect(readyTasks(log.state()).map((t) => t.id)).toEqual(["t2"]);
+    expect(readyTasks(log.state({ untilClock: 3 })).map((t) => t.id)).toEqual(["t1"]);
+  });
+
+  it("deep-clones report arrays so mutating state never mutates source records", () => {
+    const rec: HiveRecord = {
+      id: "r3",
+      at: [3, "n"],
+      time: "t",
+      by: "s1",
+      type: "task",
+      taskId: "t1",
+      on: "r2",
+      change: { state: "done", report: { summary: "ok", checks: [{ name: "test", state: "passed" }] } },
+    };
+    const state = reduceRoom([
+      { id: "r1", at: [1, "n"], time: "t", by: "human", type: "open", title: "x" },
+      { id: "r2", at: [2, "n"], time: "t", by: "human", type: "add", task: { id: "t1", title: "y" } },
+      rec,
+    ]);
+    state.tasks[0]!.report!.checks![0]!.state = "failed";
+    expect((rec as Extract<HiveRecord, { type: "task" }>).change.report?.checks?.[0]?.state).toBe("passed");
   });
 });

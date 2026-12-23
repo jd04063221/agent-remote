@@ -22,3 +22,8 @@
 5. 确认 `git rev-parse HEAD` 仍是刚才通过检查的那个提交，再打 tag 并推送：`git tag vX.Y.Z && git push origin vX.Y.Z`（tag 可带后缀，例如 `v0.1.5-d`）。
 6. 等 `Release` 工作流完成，确认 GitHub Release 已发布、附件齐全。
 7. 第 3 或第 4 步不通过时：先修复并重新推送 `main`，从第 3 步重来，不要打 tag。
+
+## 跨语言一致性与工具链
+
+- `packages/hive/src/fixtures/room-conformance.json` 由 TypeScript（`packages/hive/src/room.test.ts`）与 Go（`apps/remote-node/internal/hive/room_test.go`）共同消费。修改 `room.ts` / `room.go` 或新增记录类型时必须同步更新两侧实现与该语料。
+- 修改 `apps/remote-node` 后，若本机未安装 Go，需明确告知用户交由 GitHub Actions CI（`go test -race -v ./...`）验证，并提醒重新构建 `apps/remote-node/bin/agent-remote-node`。

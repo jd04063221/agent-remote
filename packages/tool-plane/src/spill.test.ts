@@ -27,7 +27,35 @@ describe("LocalSpillStore", () => {
     expect(saved.locator.startsWith(path.join(root, "spill"))).toBe(true);
     expect(fs.existsSync(saved.locator)).toBe(true);
     expect(saved.hint).toContain("read_spill");
-    expect(store.read(saved.locator)).toBe(text);
+    expect(saved.hint).not.toContain("read_file");
+    expect(store.read(saved.locator, { sessionId: "sess-1" })).toBe(text);
+  });
+
+  it("blocks cross-session spill reads when sessionId is provided", () => {
+    const saved = store.save({ sessionId: "sess-1", name: "secret", text: "top-secret" });
+    expect(() => store.read(saved.locator, { sessionId: "sess-2" })).toThrow(/different session/);
+    expect(store.read(saved.locator, { sessionId: "sess-1" })).toBe("top-secret");
+  });
+
+  it("reads offsets beyond 512KB without splitting multi-byte UTF-8 characters", () => {
+    const prefix = "中".repeat(200_000); // 600KB UTF-8
+    const tail = "尾部结论🚀DONE";
+    const saved = store.save({ sessionId: "sess-big", name: "huge", text: prefix + tail });
+    expect(store.read(saved.locator, { sessionId: "sess-big", offset: 200_000, limit: 20 })).toBe(tail);
+  });
+
+  it("deletes session spill directory and prunes stale directories", () => {
+    const a = store.save({ sessionId: "sess-a", name: "a", text: "aaa" });
+    const b = store.save({ sessionId: "sess-b", name: "b", text: "bbb" });
+    store.deleteSession("sess-a");
+    expect(fs.existsSync(a.locator)).toBe(false);
+    expect(fs.existsSync(b.locator)).toBe(true);
+
+    const oldTime = new Date(Date.now() - 48 * 3600_000);
+    fs.utimesSync(path.dirname(b.locator), oldTime, oldTime);
+    const removed = store.pruneStale(24 * 3600_000);
+    expect(removed).toBe(1);
+    expect(fs.existsSync(b.locator)).toBe(false);
   });
 
   it("groups files per session digest and never reuses a name", () => {

@@ -267,6 +267,16 @@ export function registerFederatedSubagentTools(options: {
       if (!plan) {
         return { ok: false, content: `Unknown subagent target "${name}".` };
       }
+      const depth = options.depth ?? 0;
+      const maxDepth = options.maxDepth ?? DEFAULT_MAX_SUBAGENT_DEPTH;
+      if (!canDelegate(depth, maxDepth)) {
+        return {
+          ok: false,
+          content:
+            `Remote model delegation refused: depth limit reached (${depth}/${maxDepth}). ` +
+            "Finish this subtask directly instead of delegating further.",
+        };
+      }
       const res = await options.executor({
         parentSessionId: ctx.sessionId,
         subagentName: name,
@@ -275,6 +285,7 @@ export function registerFederatedSubagentTools(options: {
         profileId: plan.profileId,
         model: plan.model,
         effort: plan.effort,
+        depth: childDepth(depth),
         task: prompt,
         pureInferenceOnly: true,
         readOnly: true,

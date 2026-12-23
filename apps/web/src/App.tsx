@@ -20,10 +20,13 @@ import { ModelPicker } from "./ModelPicker";
 import type {
   ApprovalRequest,
   CatalogSnapshot,
+  HiveRoomDetail,
+  HiveRoomSummary,
   HostState,
   HubStateSnapshot,
   ProfileState,
   QuotaSnapshot,
+  SearchResultItem,
   SubagentOverride,
   ThinkingEffort,
   ThreadEvent,
@@ -58,12 +61,23 @@ class ApiError extends Error {
   }
 }
 
-async function api<T>(segments: readonly string[], init?: RequestInit): Promise<T> {
+async function api<T>(
+  segments: readonly string[],
+  init?: RequestInit,
+  query?: Record<string, string | number | undefined>,
+): Promise<T> {
   if (segments.length === 0 || segments.some((s) => !s)) {
     throw new Error("Invalid API endpoint");
   }
   const encodedPath = segments.map((s) => encodeURIComponent(s)).join("/");
-  const res = await fetch(`/api/${encodedPath}`, {
+  const params = new URLSearchParams();
+  if (query) {
+    for (const [k, v] of Object.entries(query)) {
+      if (v !== undefined && v !== "") params.set(k, String(v));
+    }
+  }
+  const qs = params.toString();
+  const res = await fetch(`/api/${encodedPath}${qs ? `?${qs}` : ""}`, {
     credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
     ...init,
@@ -152,8 +166,32 @@ export function App() {
   const [showSubagentDrawer, setShowSubagentDrawer] = useState(false);
 
   // Modals & Split Compare
-  const [modal, setModal] = useState<null | "host" | "profile" | "thread" | "blueprint">(null);
+  const [modal, setModal] = useState<null | "host" | "profile" | "thread" | "blueprint" | "hive">(null);
   const [compareThreadId, setCompareThreadId] = useState<string | null>(null);
+
+  // Sidebar FTS5 search state
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResults, setSearchResults] = useState<SearchResultItem[] | null>(null);
+
+  // Hive collaboration rooms state
+  const [activeHiveRoomId, setActiveHiveRoomId] = useState<string | null>(null);
+  const [activeHiveRoom, setActiveHiveRoom] = useState<HiveRoomDetail | null>(null);
+  const [hiveReplayClock, setHiveReplayClock] = useState<number | null>(null);
+  const [hiveMessageText, setHiveMessageText] = useState("");
+  const [hiveTaskTitle, setHiveTaskTitle] = useState("");
+  const [hiveFreeAnswers, setHiveFreeAnswers] = useState<Record<string, string>>({});
+  const [hiveDraft, setHiveDraft] = useState({
+    title: "",
+    workspaceRoot: "",
+    prompt: "",
+    each: false,
+    relayBudget: 60,
+    seats: [] as Array<{ profileId: string; name: string; mode: string }>,
+  });
+  const activeHiveRoomIdRef = useRef<string | null>(null);
+  activeHiveRoomIdRef.current = activeHiveRoomId;
+  const hiveReplayClockRef = useRef<number | null>(null);
+  hiveReplayClockRef.current = hiveReplayClock;
   const [blueprintDraft, setBlueprintDraft] = useState({
     name: "reviewer",
     description: "Focused code review subagent",
@@ -223,6 +261,9 @@ export function App() {
     setState(snap);
     if (snap.localEnv?.defaultWorkspaceRoot) {
       setThreadDraft((prev) =>
+        prev.workspaceRoot ? prev : { ...prev, workspaceRoot: snap.localEnv!.defaultWorkspaceRoot },
+      );
+      setHiveDraft((prev) =>
         prev.workspaceRoot ? prev : { ...prev, workspaceRoot: snap.localEnv!.defaultWorkspaceRoot },
       );
     }
@@ -403,6 +444,31 @@ export function App() {
             ...prev,
             pendingApprovals: prev.pendingApprovals.filter((a) => a.id !== id),
           }));
+        } else if (msg.type === "hive_room_updated") {
+          const summary = msg.payload as HiveRoomSummary;
+          setState((prev) => ({
+            ...prev,
+            hiveRooms: [
+              summary,
+              ...(prev.hiveRooms ?? []).filter((r) => r.id !== summary.id),
+            ],
+          }));
+          if (activeHiveRoomIdRef.current === summary.id && hiveReplayClockRef.current === null) {
+            void api<HiveRoomDetail>(["hive", "rooms", summary.id])
+              .then((detail) => setActiveHiveRoom(detail))
+              .catch(() => {});
+          }
+        } else if (msg.type === "hive_room_deleted") {
+          const { id } = msg.payload as { id: string };
+          setState((prev) => ({
+            ...prev,
+            hiveRooms: (prev.hiveRooms ?? []).filter((r) => r.id !== id),
+          }));
+          if (activeHiveRoomIdRef.current === id) {
+            setActiveHiveRoomId(null);
+            setActiveHiveRoom(null);
+            setHiveReplayClock(null);
+          }
         }
       };
     };
@@ -430,6 +496,176 @@ export function App() {
       setEventsByThread((prev) => ({ ...prev, [compareThreadId]: d.events }));
     });
   }, [compareThreadId]);
+
+  const loadHiveRoom = useCallback(async (roomId: string, untilClock?: number | null) => {
+    try {
+      const detail = await api<HiveRoomDetail>(
+        ["hive", "rooms", roomId],
+        undefined,
+        untilClock !== null && untilClock !== undefined ? { untilClock } : undefined,
+      );
+      setActiveHiveRoom(detail);
+    } catch (e) {
+      notify(t("toast.hiveActionFailed", { msg: (e as Error).message }));
+    }
+  }, [notify, t]);
+
+  useEffect(() => {
+    if (!activeHiveRoomId) {
+      setActiveHiveRoom(null);
+      return;
+    }
+    void loadHiveRoom(activeHiveRoomId, hiveReplayClock);
+  }, [activeHiveRoomId, hiveReplayClock, loadHiveRoom]);
+
+  const handleRunSearch = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const q = searchQuery.trim();
+    if (!q) {
+      setSearchResults(null);
+      return;
+    }
+    try {
+      const r = await api<{ results: SearchResultItem[] }>(["search"], undefined, { q, limit: 25 });
+      setSearchResults(r.results);
+    } catch (err) {
+      notify(t("toast.hiveActionFailed", { msg: (err as Error).message }));
+    }
+  };
+
+  const openNewHiveModal = () => {
+    const defaultProfile = state.profiles[0]?.id ?? "";
+    const secondProfile = state.profiles[1]?.id ?? defaultProfile;
+    setHiveDraft((prev) => ({
+      title: prev.title || t("modal.hive.defaultTitle"),
+      workspaceRoot: prev.workspaceRoot || state.localEnv?.defaultWorkspaceRoot || "",
+      prompt: "",
+      each: false,
+      relayBudget: 60,
+      seats:
+        defaultProfile
+          ? state.profiles.length >= 2
+            ? [
+                { profileId: defaultProfile, name: "", mode: "default" },
+                { profileId: secondProfile, name: "", mode: "default" },
+              ]
+            : [{ profileId: defaultProfile, name: "", mode: "default" }]
+          : [],
+    }));
+    setModal("hive");
+  };
+
+  const handleDeleteHiveRoom = async (roomId: string, title: string) => {
+    try {
+      const r = await api<{ ok: boolean; state?: HubStateSnapshot }>(
+        ["hive", "rooms", roomId],
+        { method: "DELETE" },
+      );
+      if (r.state) applyStateSnapshot(r.state);
+      if (activeHiveRoomId === roomId) {
+        setActiveHiveRoomId(null);
+        setActiveHiveRoom(null);
+        setHiveReplayClock(null);
+      }
+      notify(t("toast.hiveDeleted", { title }));
+    } catch (e) {
+      notify(t("toast.hiveActionFailed", { msg: (e as Error).message }));
+    }
+  };
+
+  const handleHiveSay = async () => {
+    if (!activeHiveRoomId || !hiveMessageText.trim()) return;
+    const text = hiveMessageText;
+    setHiveMessageText("");
+    try {
+      const r = await api<{ room: HiveRoomDetail }>(["hive", "rooms", activeHiveRoomId, "say"], {
+        method: "POST",
+        body: JSON.stringify({ text }),
+      });
+      setHiveReplayClock(null);
+      setActiveHiveRoom(r.room);
+    } catch (e) {
+      notify(t("toast.hiveActionFailed", { msg: (e as Error).message }));
+    }
+  };
+
+  const handleHiveAddTask = async () => {
+    if (!activeHiveRoomId || !hiveTaskTitle.trim()) return;
+    const title = hiveTaskTitle.trim();
+    setHiveTaskTitle("");
+    try {
+      const r = await api<{ room: HiveRoomDetail }>(["hive", "rooms", activeHiveRoomId, "tasks"], {
+        method: "POST",
+        body: JSON.stringify({ title }),
+      });
+      setHiveReplayClock(null);
+      setActiveHiveRoom(r.room);
+    } catch (e) {
+      notify(t("toast.hiveActionFailed", { msg: (e as Error).message }));
+    }
+  };
+
+  const handleHiveAnswer = async (askId: string, optionId?: string, text?: string) => {
+    if (!activeHiveRoomId) return;
+    try {
+      const r = await api<{ room: HiveRoomDetail }>(["hive", "rooms", activeHiveRoomId, "answers"], {
+        method: "POST",
+        body: JSON.stringify({ askId, optionId, text }),
+      });
+      setHiveReplayClock(null);
+      setActiveHiveRoom(r.room);
+      setHiveFreeAnswers((prev) => ({ ...prev, [askId]: "" }));
+    } catch (e) {
+      notify(t("toast.hiveActionFailed", { msg: (e as Error).message }));
+    }
+  };
+
+  const handleHivePauseToggle = async () => {
+    if (!activeHiveRoomId || !activeHiveRoom) return;
+    try {
+      const r = await api<{ room: HiveRoomDetail }>(["hive", "rooms", activeHiveRoomId, "pause"], {
+        method: "POST",
+        body: JSON.stringify({ paused: !activeHiveRoom.state.paused }),
+      });
+      setHiveReplayClock(null);
+      setActiveHiveRoom(r.room);
+    } catch (e) {
+      notify(t("toast.hiveActionFailed", { msg: (e as Error).message }));
+    }
+  };
+
+  const handleHiveSeatMode = async (seatId: string, mode: string) => {
+    if (!activeHiveRoomId) return;
+    try {
+      const r = await api<{ room: HiveRoomDetail }>(["hive", "rooms", activeHiveRoomId, "seats"], {
+        method: "POST",
+        body: JSON.stringify({ action: "seatMode", seatId, mode }),
+      });
+      setActiveHiveRoom(r.room);
+    } catch (e) {
+      notify(t("toast.hiveActionFailed", { msg: (e as Error).message }));
+    }
+  };
+
+  const handleSecondLook = async (reviewerProfileId: string) => {
+    if (!activeThread || !reviewerProfileId) return;
+    try {
+      const r = await api<{ room: HiveRoomDetail; state?: HubStateSnapshot }>(
+        ["hive", "second-look"],
+        {
+          method: "POST",
+          body: JSON.stringify({ sourceThreadId: activeThread.id, reviewerProfileId }),
+        },
+      );
+      if (r.state) applyStateSnapshot(r.state);
+      setActiveHiveRoomId(r.room.meta.id);
+      setActiveHiveRoom(r.room);
+      setHiveReplayClock(null);
+      notify(t("toast.hiveCreated", { title: r.room.meta.title }));
+    } catch (e) {
+      notify(t("toast.hiveActionFailed", { msg: (e as Error).message }));
+    }
+  };
 
   const activeThread = useMemo(
     () => state.threads.find((th) => th.id === activeThreadId) ?? null,
@@ -985,6 +1221,107 @@ export function App() {
           </div>
         </div>
 
+        <form className="search-box" onSubmit={(e) => void handleRunSearch(e)}>
+          <input
+            value={searchQuery}
+            placeholder={t("search.placeholder")}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              if (!e.target.value.trim()) setSearchResults(null);
+            }}
+          />
+          {searchResults !== null && (
+            <button
+              type="button"
+              className="btn ghost xs"
+              onClick={() => {
+                setSearchQuery("");
+                setSearchResults(null);
+              }}
+            >
+              {t("search.clear")}
+            </button>
+          )}
+        </form>
+        {searchResults !== null && (
+          <div className="search-results">
+            {searchResults.length === 0 ? (
+              <div className="empty-hint">{t("search.noResults")}</div>
+            ) : (
+              searchResults.map((hit) => {
+                const thr = state.threads.find((th) => th.id === hit.threadId);
+                return (
+                  <div
+                    key={`${hit.threadId}-${hit.eventId}`}
+                    className="search-hit"
+                    onClick={() => {
+                      setActiveHiveRoomId(null);
+                      setActiveThreadId(hit.threadId);
+                    }}
+                  >
+                    <div className="search-hit-meta">
+                      <strong>{thr?.title ?? hit.threadId}</strong>
+                      <span>{hit.kind}</span>
+                    </div>
+                    <div className="search-hit-snippet">{hit.snippet}</div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        )}
+
+        <section className="side-section">
+          <div className="section-head">
+            <span>{t("sidebar.hive", { count: state.hiveRooms?.length ?? 0 })}</span>
+            <button className="btn ghost xs" onClick={openNewHiveModal}>
+              {t("sidebar.addHive")}
+            </button>
+          </div>
+          {(!state.hiveRooms || state.hiveRooms.length === 0) && (
+            <div className="empty-hint">{t("sidebar.hiveEmpty")}</div>
+          )}
+          {(state.hiveRooms ?? []).map((rm) => (
+            <div
+              key={rm.id}
+              className={`thread-item ${activeHiveRoomId === rm.id ? "active" : ""}`}
+              onClick={() => {
+                setHiveReplayClock(null);
+                setActiveHiveRoomId(rm.id);
+              }}
+            >
+              <div className="thread-row">
+                <span className="thread-title-wrap">
+                  <span
+                    className={`dot ${rm.paused ? "warn" : rm.pendingAskCount > 0 ? "err" : "ok"}`}
+                  />
+                  <span className="thread-title">{rm.title}</span>
+                </span>
+                <button
+                  className="btn danger-ghost xs"
+                  title={t("sidebar.deleteHiveTooltip")}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleDeleteHiveRoom(rm.id, rm.title);
+                  }}
+                >
+                  ×
+                </button>
+              </div>
+              <div className="thread-meta">
+                <span className="badge">{rm.each ? t("hive.modeEach") : t("hive.modeCollab")}</span>
+                <span className="badge green">
+                  {rm.doneTaskCount}/{rm.taskCount}
+                </span>
+                <span className="badge">
+                  {rm.turnsSinceHuman}/{rm.relayBudget}
+                </span>
+                {rm.paused && <span className="badge warn">{t("hive.pausedBadge")}</span>}
+              </div>
+            </div>
+          ))}
+        </section>
+
         <section className="side-section">
           <div className="section-head">
             <span>{t("sidebar.threads", { count: state.threads.length })}</span>
@@ -998,8 +1335,11 @@ export function App() {
             return (
               <div
                 key={th.id}
-                className={`thread-item ${th.id === activeThreadId ? "active" : ""}`}
-                onClick={() => setActiveThreadId(th.id)}
+                className={`thread-item ${!activeHiveRoomId && th.id === activeThreadId ? "active" : ""}`}
+                onClick={() => {
+                  setActiveHiveRoomId(null);
+                  setActiveThreadId(th.id);
+                }}
               >
                 <div className="thread-row">
                   <span className="thread-title-wrap">
@@ -1130,10 +1470,24 @@ export function App() {
                   {h.transport} · {h.transport === "tailnet-direct" ? h.endpoint || h.id : h.sshTarget || h.id}
                 </div>
                 {h.probe && (
-                  <div className="fleet-probe">
-                    {h.probe.hostname} ({h.probe.os}/{h.probe.arch}) ·{" "}
-                    {t("sidebar.probedAgents", { count: installedAgents.length })}
-                  </div>
+                  <>
+                    <div className="fleet-probe">
+                      {h.probe.hostname} ({h.probe.os}/{h.probe.arch}) · v
+                      {h.probe.protocolVersion ?? 1} ·{" "}
+                      {t("sidebar.probedAgents", { count: installedAgents.length })}
+                    </div>
+                    {h.probe.features && Object.keys(h.probe.features).length > 0 && (
+                      <div className="feature-chips">
+                        {Object.entries(h.probe.features)
+                          .filter(([, v]) => Number(v) >= 1)
+                          .map(([feat]) => (
+                            <span key={feat} className="badge">
+                              {feat}
+                            </span>
+                          ))}
+                      </div>
+                    )}
+                  </>
                 )}
                 {h.lastError && <div className="fleet-error">{h.lastError}</div>}
                 {hostProfiles.map((p) => {
@@ -1267,9 +1621,239 @@ export function App() {
         </section>
       </aside>
 
-      {/* CENTER CANVAS: Unified Conversation + Approvals + Per-Task Composer */}
+      {/* CENTER CANVAS: Hive Room OR Unified Conversation + Approvals + Per-Task Composer */}
       <main className="canvas">
-        {!activeThread ? (
+        {activeHiveRoomId && activeHiveRoom ? (
+          <>
+            <header className="canvas-header">
+              <div>
+                <strong>{activeHiveRoom.state.title || activeHiveRoom.meta.title}</strong>
+                <span className="header-sub">
+                  {activeHiveRoom.state.each ? t("hive.modeEach") : t("hive.modeCollab")} ·{" "}
+                  {activeHiveRoom.meta.turnsSinceHuman}/{activeHiveRoom.meta.relayBudget}
+                </span>
+              </div>
+              <div className="header-badges">
+                {activeHiveRoom.state.paused && (
+                  <span className="badge warn">{t("hive.pausedBadge")}</span>
+                )}
+                <button className="btn sm" onClick={() => void handleHivePauseToggle()}>
+                  {activeHiveRoom.state.paused ? t("hive.resume") : t("hive.pause")}
+                </button>
+                <button
+                  className="btn ghost sm"
+                  onClick={() => {
+                    setActiveHiveRoomId(null);
+                    setHiveReplayClock(null);
+                  }}
+                >
+                  {t("hive.closeRoom")}
+                </button>
+              </div>
+            </header>
+
+            <div className="hive-seat-strip">
+              {activeHiveRoom.state.seats.map((seat) => {
+                const rt = activeHiveRoom.seatsRuntime[seat.id];
+                const dotClass =
+                  rt?.status === "running"
+                    ? "warn pulse"
+                    : rt?.status === "waiting_approval" || rt?.status === "error"
+                      ? "err"
+                      : "ok";
+                return (
+                  <div key={seat.id} className="hive-seat-chip">
+                    <span className={`dot ${dotClass}`} />
+                    <strong>{seat.name || seat.id}</strong>
+                    <span className="muted-sm">
+                      {seat.agent}@{seat.node}
+                    </span>
+                    <select
+                      value={seat.mode ?? "default"}
+                      onChange={(e) => void handleHiveSeatMode(seat.id, e.target.value)}
+                    >
+                      <option value="plan">plan</option>
+                      <option value="default">default</option>
+                      <option value="accept-edits">accept-edits</option>
+                      <option value="auto">auto</option>
+                      <option value="workspace-full">workspace-full</option>
+                      <option value="full-access">full-access</option>
+                    </select>
+                    <button
+                      className="btn ghost xs"
+                      onClick={() =>
+                        setHiveMessageText((prev) => `${prev ? `${prev} ` : ""}@${seat.name || seat.id} `)
+                      }
+                    >
+                      @{seat.id}
+                    </button>
+                    {seat.threadId && (
+                      <button
+                        className="btn ghost xs"
+                        title={t("hive.openThread")}
+                        onClick={() => {
+                          setActiveHiveRoomId(null);
+                          setActiveThreadId(seat.threadId!);
+                        }}
+                      >
+                        ↗
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {activeHiveRoom.maxClock > 1 && (
+              <div className="hive-replay-bar">
+                <span>{t("hive.replayLabel")}</span>
+                <input
+                  type="range"
+                  min={1}
+                  max={activeHiveRoom.maxClock}
+                  value={hiveReplayClock ?? activeHiveRoom.maxClock}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setHiveReplayClock(v >= activeHiveRoom.maxClock ? null : v);
+                  }}
+                />
+                <span>
+                  {hiveReplayClock ?? activeHiveRoom.maxClock}/{activeHiveRoom.maxClock}
+                </span>
+              </div>
+            )}
+
+            <div className="feed">
+              {activeHiveRoom.state.messages.map((m) => {
+                if (m.kind === "trouble") {
+                  return (
+                    <div key={m.recordId} className="hive-banner trouble">
+                      ⚠ [{m.seatId ?? m.by}] {m.text}
+                    </div>
+                  );
+                }
+                if (m.kind === "afresh") {
+                  return (
+                    <div key={m.recordId} className="hive-banner">
+                      ↻ [{m.seatId ?? m.by}] {m.text}
+                    </div>
+                  );
+                }
+                const authorSeat = activeHiveRoom.state.seats.find((s) => s.id === m.by);
+                return (
+                  <div key={m.recordId} className={`msg ${m.by === "human" ? "user" : "assistant"}`}>
+                    <div className="msg-label">
+                      <strong>{m.by === "human" ? t("feed.you") : authorSeat?.name || m.by}</strong>
+                      {m.to?.map((targetId) => {
+                        const targetSeat = activeHiveRoom.state.seats.find((s) => s.id === targetId);
+                        return (
+                          <span key={targetId} className="badge">
+                            @{targetSeat?.name || targetId}
+                          </span>
+                        );
+                      })}
+                      {m.about && <span className="badge">{m.about}</span>}
+                    </div>
+                    <MarkdownContent
+                      content={m.text}
+                      copyLabel={t("common.copy")}
+                      copiedLabel={t("common.copied")}
+                    />
+                  </div>
+                );
+              })}
+
+              {activeHiveRoom.state.asks.map((ask) => (
+                <div key={ask.id} className="approval-card">
+                  <div className="approval-head">
+                    <strong>{ask.title}</strong>
+                    <span className="badge">{ask.by ?? ask.kind}</span>
+                  </div>
+                  {ask.text && <div className="muted-sm">{ask.text}</div>}
+                  {ask.answeredBy ? (
+                    <div className="muted-sm">
+                      ✓ {ask.answeredBy}: {ask.answerText || ask.optionId}
+                    </div>
+                  ) : (
+                    <>
+                      <div className="approval-actions">
+                        {ask.options.map((opt) => (
+                          <button
+                            key={opt.id}
+                            className="btn primary sm"
+                            onClick={() => void handleHiveAnswer(ask.id, opt.id, opt.label)}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                      {ask.free && (
+                        <div className="commit-box" style={{ marginTop: 6 }}>
+                          <input
+                            placeholder={t("hive.freeAnswerPlaceholder")}
+                            value={hiveFreeAnswers[ask.id] ?? ""}
+                            onChange={(e) =>
+                              setHiveFreeAnswers((prev) => ({ ...prev, [ask.id]: e.target.value }))
+                            }
+                          />
+                          <button
+                            className="btn sm"
+                            onClick={() =>
+                              void handleHiveAnswer(ask.id, undefined, hiveFreeAnswers[ask.id])
+                            }
+                          >
+                            {t("hive.answerBtn")}
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              ))}
+
+              {activeHiveRoom.state.finished && (
+                <div className="hive-banner finished">
+                  ✓ {t("hive.finishedBanner", { count: activeHiveRoom.state.finished.count ?? activeHiveRoom.state.tasks.length })}
+                  {activeHiveRoom.state.finished.summary ? `: ${activeHiveRoom.state.finished.summary}` : ""}
+                </div>
+              )}
+            </div>
+
+            <div className="composer">
+              <div className="hive-mention-bar">
+                {activeHiveRoom.state.seats.map((seat) => (
+                  <button
+                    key={seat.id}
+                    className="btn ghost xs"
+                    onClick={() =>
+                      setHiveMessageText((prev) => `${prev ? `${prev} ` : ""}@${seat.name || seat.id} `)
+                    }
+                  >
+                    @{seat.name || seat.id}
+                  </button>
+                ))}
+              </div>
+              <textarea
+                rows={2}
+                placeholder={t("hive.composerPlaceholder")}
+                value={hiveMessageText}
+                onChange={(e) => setHiveMessageText(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                    e.preventDefault();
+                    void handleHiveSay();
+                  }
+                }}
+              />
+              <div className="composer-controls">
+                <span className="spacer" />
+                <button className="btn primary sm" onClick={() => void handleHiveSay()}>
+                  {t("hive.send")}
+                </button>
+              </div>
+            </div>
+          </>
+        ) : !activeThread ? (
           <div className="welcome">
             <h2>{t("welcome.title")}</h2>
             <p>{t("welcome.desc")}</p>
@@ -1327,6 +1911,22 @@ export function App() {
                 </span>
               </div>
               <div className="header-badges">
+                {state.profiles.length >= 1 && (
+                  <select
+                    value=""
+                    onChange={(e) => {
+                      if (e.target.value) void handleSecondLook(e.target.value);
+                    }}
+                    title={t("hive.secondLookPick")}
+                  >
+                    <option value="">{t("hive.secondLook")}</option>
+                    {state.profiles.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.agent}@{p.hostId})
+                      </option>
+                    ))}
+                  </select>
+                )}
                 {state.threads.length > 1 && (
                   <select
                     value={compareThreadId ?? ""}
@@ -1912,8 +2512,88 @@ export function App() {
         )}
       </main>
 
-      {/* RIGHT INSPECTOR: Unified Diff / Local Terminal / Quota Savings */}
+      {/* RIGHT INSPECTOR: Hive Task Board OR Unified Diff / Local Terminal / Quota Savings */}
       <aside className="inspector">
+        {activeHiveRoomId && activeHiveRoom ? (
+          <div className="inspector-body">
+            <div className="section-head">
+              <span>
+                {t("hive.tasksHead", {
+                  done: activeHiveRoom.state.tasks.filter((tk) => tk.state === "done").length,
+                  total: activeHiveRoom.state.tasks.length,
+                })}
+              </span>
+            </div>
+            <div className="commit-box" style={{ marginBottom: 8 }}>
+              <input
+                placeholder={t("hive.addTaskPlaceholder")}
+                value={hiveTaskTitle}
+                onChange={(e) => setHiveTaskTitle(e.target.value)}
+              />
+              <button className="btn primary sm" onClick={() => void handleHiveAddTask()}>
+                {t("hive.addTask")}
+              </button>
+            </div>
+            {activeHiveRoom.state.tasks.length === 0 && (
+              <div className="empty-hint">{t("hive.tasksEmpty")}</div>
+            )}
+            {activeHiveRoom.state.tasks.map((tk) => {
+              const totalSteps = tk.steps.length || 1;
+              const pct =
+                tk.state === "done"
+                  ? 100
+                  : Math.min(100, Math.round((tk.stepIndex / totalSteps) * 100));
+              const badgeCls =
+                tk.state === "done"
+                  ? "green"
+                  : tk.state === "need"
+                    ? "warn"
+                    : tk.state === "dropped"
+                      ? "err"
+                      : "";
+              return (
+                <div key={tk.id} className="hive-task-card">
+                  <div className="hive-task-head">
+                    <strong>{tk.title}</strong>
+                    <span className={`badge ${badgeCls}`}>{tk.state}</span>
+                  </div>
+                  <div className="muted-sm">
+                    {tk.id}
+                    {tk.seat ? ` · ${tk.seat}` : tk.for ? ` · for:${tk.for}` : ""}
+                    {tk.steps.length > 0 ? ` · ${tk.stepIndex}/${tk.steps.length}` : ""}
+                  </div>
+                  <div className={`hive-progress ${tk.state}`}>
+                    <div style={{ width: `${pct}%` }} />
+                  </div>
+                  {tk.report?.summary && <div className="muted-sm">{tk.report.summary}</div>}
+                  {tk.report?.checks && tk.report.checks.length > 0 && (
+                    <div className="feature-chips">
+                      {tk.report.checks.map((ck) => (
+                        <span
+                          key={ck.name}
+                          className={`badge ${ck.state === "passed" ? "green" : ck.state === "failed" ? "err" : ""}`}
+                        >
+                          {ck.name}:{ck.state}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {tk.madeFiles && tk.madeFiles.length > 0 && (
+                    <div className="muted-sm" style={{ marginTop: 4 }}>
+                      {t("hive.verifiedFiles")}: {tk.madeFiles.map((f) => f.path).join(", ")}
+                    </div>
+                  )}
+                  {tk.others.length > 0 && (
+                    <div className="muted-sm" style={{ marginTop: 4 }}>
+                      {t("hive.otherFinish")}: {tk.others.map((o) => `${o.by}(${o.summary ?? "done"})`).join(", ")}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+        <>
         <div className="tabs">
           <button className={inspectorTab === "diff" ? "active" : ""} onClick={() => setInspectorTab("diff")}>
             {t("inspector.tabDiff", { count: diffState.files.length })}
@@ -2086,9 +2766,177 @@ export function App() {
           </div>
           );
         })()}
+        </>
+        )}
       </aside>
 
       {/* MODALS */}
+      {modal === "hive" && (
+        <div className="modal-backdrop" onClick={() => setModal(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <h3>{t("modal.hive.title")}</h3>
+            <label>
+              {t("modal.hive.name")}
+              <input
+                value={hiveDraft.title}
+                onChange={(e) => setHiveDraft({ ...hiveDraft, title: e.target.value })}
+              />
+            </label>
+            <label>
+              {t("modal.hive.workspace")}
+              <input
+                value={hiveDraft.workspaceRoot}
+                onChange={(e) => setHiveDraft({ ...hiveDraft, workspaceRoot: e.target.value })}
+              />
+            </label>
+            <label>
+              {t("modal.hive.prompt")}
+              <textarea
+                rows={3}
+                value={hiveDraft.prompt}
+                onChange={(e) => setHiveDraft({ ...hiveDraft, prompt: e.target.value })}
+              />
+            </label>
+            <label>
+              {t("modal.hive.mode")}
+              <select
+                value={hiveDraft.each ? "each" : "collab"}
+                onChange={(e) => setHiveDraft({ ...hiveDraft, each: e.target.value === "each" })}
+              >
+                <option value="collab">{t("hive.modeCollab")}</option>
+                <option value="each">{t("hive.modeEach")}</option>
+              </select>
+            </label>
+            <label>
+              {t("modal.hive.relayBudget")}
+              <input
+                type="number"
+                min={1}
+                max={500}
+                value={hiveDraft.relayBudget}
+                onChange={(e) =>
+                  setHiveDraft({ ...hiveDraft, relayBudget: Number(e.target.value) || 60 })
+                }
+              />
+            </label>
+            <div className="section-head">
+              <span>{t("modal.hive.seats")}</span>
+              <button
+                type="button"
+                className="btn ghost xs"
+                onClick={() =>
+                  setHiveDraft((prev) => ({
+                    ...prev,
+                    seats: [
+                      ...prev.seats,
+                      { profileId: state.profiles[0]?.id ?? "", name: "", mode: "default" },
+                    ],
+                  }))
+                }
+              >
+                {t("modal.hive.addSeat")}
+              </button>
+            </div>
+            {hiveDraft.seats.map((seat, idx) => (
+              <div key={idx} className="hive-seat-draft-row">
+                <select
+                  value={seat.profileId}
+                  onChange={(e) => {
+                    const next = [...hiveDraft.seats];
+                    next[idx] = { ...seat, profileId: e.target.value };
+                    setHiveDraft({ ...hiveDraft, seats: next });
+                  }}
+                >
+                  {state.profiles.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.agent}@{p.hostId})
+                    </option>
+                  ))}
+                </select>
+                <input
+                  placeholder={t("modal.hive.seatName")}
+                  value={seat.name}
+                  onChange={(e) => {
+                    const next = [...hiveDraft.seats];
+                    next[idx] = { ...seat, name: e.target.value };
+                    setHiveDraft({ ...hiveDraft, seats: next });
+                  }}
+                />
+                <select
+                  value={seat.mode}
+                  onChange={(e) => {
+                    const next = [...hiveDraft.seats];
+                    next[idx] = { ...seat, mode: e.target.value };
+                    setHiveDraft({ ...hiveDraft, seats: next });
+                  }}
+                >
+                  <option value="plan">plan</option>
+                  <option value="default">default</option>
+                  <option value="accept-edits">accept-edits</option>
+                  <option value="auto">auto</option>
+                  <option value="workspace-full">workspace-full</option>
+                  <option value="full-access">full-access</option>
+                </select>
+                <button
+                  type="button"
+                  className="btn danger-ghost xs"
+                  onClick={() =>
+                    setHiveDraft((prev) => ({
+                      ...prev,
+                      seats: prev.seats.filter((_, i) => i !== idx),
+                    }))
+                  }
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+            <div className="modal-actions">
+              <button className="btn" onClick={() => setModal(null)}>
+                {t("common.cancel")}
+              </button>
+              <button
+                className="btn primary"
+                onClick={async () => {
+                  const seats = hiveDraft.seats.filter((s) => s.profileId);
+                  if (seats.length === 0) return notify(t("toast.hiveNeedSeat"));
+                  try {
+                    const r = await api<{ room: HiveRoomDetail; state?: HubStateSnapshot }>(
+                      ["hive", "rooms"],
+                      {
+                        method: "POST",
+                        body: JSON.stringify({
+                          title: hiveDraft.title || t("modal.hive.defaultTitle"),
+                          workspaceRoot: hiveDraft.workspaceRoot,
+                          prompt: hiveDraft.prompt,
+                          each: hiveDraft.each,
+                          relayBudget: hiveDraft.relayBudget,
+                          seats: seats.map((s) => ({
+                            profileId: s.profileId,
+                            name: s.name.trim() || undefined,
+                            mode: s.mode,
+                          })),
+                        }),
+                      },
+                    );
+                    if (r.state) applyStateSnapshot(r.state);
+                    setActiveHiveRoomId(r.room.meta.id);
+                    setActiveHiveRoom(r.room);
+                    setHiveReplayClock(null);
+                    setModal(null);
+                    notify(t("toast.hiveCreated", { title: r.room.meta.title }));
+                  } catch (e) {
+                    notify(t("toast.hiveActionFailed", { msg: (e as Error).message }));
+                  }
+                }}
+              >
+                {t("modal.hive.create")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {modal === "host" && (
         <div className="modal-backdrop" onClick={() => setModal(null)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>

@@ -26,6 +26,9 @@ importers:
       '@agent-remote/core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@agent-remote/hive':
+        specifier: workspace:*
+        version: link:../../packages/hive
       '@agent-remote/hub-server':
         specifier: workspace:*
         version: link:../hub-server
@@ -77,6 +80,9 @@ importers:
       '@agent-remote/driver-opencode':
         specifier: workspace:*
         version: link:../../packages/drivers/opencode
+      '@agent-remote/hive':
+        specifier: workspace:*
+        version: link:../../packages/hive
       '@agent-remote/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol

@@ -4,7 +4,7 @@ import {
   type SubagentBlueprint,
   type ThinkingEffort,
 } from "@agent-remote/protocol";
-import { compactHistory } from "./compaction.js";
+import { compactHistory, firstLine, type CompactionOptions } from "./compaction.js";
 
 /**
  * Driver abstraction note: the live per-agent abstraction is `UnifiedDriverSession` and
@@ -123,8 +123,10 @@ export function buildQuotaSaverGuidance(
  */
 export function formatLocalHistoryContext(
   events: Array<{ kind: string; payload: Record<string, unknown> }>,
-  maxChars = 24_000,
+  maxCharsOrOptions: number | CompactionOptions = 24_000,
 ): string {
+  const compactionOpts: CompactionOptions =
+    typeof maxCharsOrOptions === "number" ? { maxChars: maxCharsOrOptions } : maxCharsOrOptions;
   const turns: Array<{ role: "user" | "assistant" | "subagent"; label?: string; text: string }> = [];
 
   for (const ev of events) {
@@ -146,7 +148,11 @@ export function formatLocalHistoryContext(
             ? ev.payload.preview.trim()
             : "";
       if (summaryRaw) {
-        const clipped = summaryRaw.length > 1200 ? `${summaryRaw.slice(0, 1200)}...` : summaryRaw;
+        const headline = firstLine(summaryRaw, 180);
+        const clipped =
+          summaryRaw.length > 1200
+            ? `${headline}\n${Array.from(summaryRaw).slice(0, 1020).join("")}...`
+            : summaryRaw;
         turns.push({ role: "subagent", label: name, text: clipped });
       }
     }
@@ -155,7 +161,7 @@ export function formatLocalHistoryContext(
   if (turns.length === 0) return "";
 
   // 超出预算时不再硬截断：更早的轮次压成“结论行”摘要，最近若干轮原样保留。
-  const compacted = compactHistory(turns, { maxChars });
+  const compacted = compactHistory(turns, compactionOpts);
   const rendered: string[] = [];
   if (compacted.summary) {
     rendered.push(

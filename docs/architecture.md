@@ -531,15 +531,16 @@ deny  = ["write(.git/**)", "read(.env)", "command(sudo *)"]
 
 ### 9.1 当前实现技术栈（Go + TypeScript 混合架构）
 - **本地控制平面与 UI：TypeScript Monorepo (`pnpm workspace` + Node 26+)**
-  - **Local Hub Server (`apps/hub-server`)**：原生 Node `http` + `ws` + 原生 `node:sqlite`（WAL 模式 + 单一事实来源更新 + 流式事件合并落盘 + 令牌/Cookie/Host/Origin 防护）。
-  - **Web UI (`apps/web`)**：React 19 + Vite + 原生暗色 CSS（三栏工作台、双线程分屏对比、Diff/Terminal/Quota 检视、全局审批卡片、四语言 i18n、Hub Token 解锁页）。
+  - **Local Hub Server (`apps/hub-server`)**：原生 Node `http` + `ws` + 原生 `node:sqlite`（WAL 模式 + 单一事实来源更新 + 流式事件合并落盘 + 独立 FTS5 全文检索表 + Hive 房间/记录表 + 令牌/Cookie/Host/Origin 防护）。
+  - **Web UI (`apps/web`)**：React 19 + Vite + 原生暗色 CSS（三栏工作台、侧栏 FTS5 搜索、Hive 协作群与任务看板/回放滑块、双线程分屏对比、Second Look、Diff/Terminal/Quota 检视、全局审批卡片、Probe 能力位标签、四语言 i18n、Hub Token 解锁页）。
   - **Desktop Shell (`apps/desktop`)**：**Electron** 桌面客户端（自动托管本地 `hub-server` 生命周期、跨平台系统托盘驻留、启动失败错误弹窗退出）。
-  - **CLI (`apps/cli`)**：Node `readline` 交互式终端与子命令入口（`ui` / `hub` / `acp` / `chat` / `threads` / `exec` / `doctor` / `models` / `quota` / `node deploy-script`，主命令 `agent-remote`，短别名 `ar`）。
-- **本地工具与传输层 (`packages/*`)**：
-  - `tool-plane`：异步 `fs.promises` 文件/搜索工具（`read_file`/`write_file`/`edit_file` 含 TOCTOU 哈希校验与 CRLF 适配/`delete_file`/`list_dir`/`glob`/`grep` 遵守 `read` deny 规则/`run_command` 含 `StringDecoder` UTF-8 防乱码与 PGID/进程树清理）、`WorkspaceSandbox`（大小写不敏感 `.git` 保护）、`PolicyEngine`、本地 stdio MCP 联邦代理。
-  - `transport`：Tailnet Direct WSS（指数退避重连 + 心跳 + `seq` 去重 + Ed25519 签名）、Zero-Install SSH（`--` 防参数注入 + stdin 传输 bootstrap 防 `ps` 泄露 Token）、LocalProcessChannel（全平台 `shell: false` 且不经任何 shell：Windows 上 npm/pnpm `.cmd` shim 解析到真实目标，非 shim 的 `.cmd` / `.bat` 包装脚本会被拒绝，从根上防 `cmd.exe` 参数注入）。
+  - **CLI (`apps/cli`)**：Node `readline` 交互式终端与子命令入口（`ui` / `hub` / `acp` / `chat` / `threads` / `search` / `hive` / `exec` / `doctor` / `models` / `quota` / `node deploy-script`，主命令 `agent-remote`，短别名 `ar`）。
+- **本地工具、Hive 协作与传输层 (`packages/*`)**：
+  - `hive`：对标 `dsh-Go` Hive 的无中心多 Agent 群折叠器（`reduceRoom` 因果链 DFS、`RoomLog`）、append-only `Feed`（`k`/`x` 压缩、`epoch`/`mark` 分叉探测、UTF-8 字节预算）、5 帧多跳路由 `HiveNode`、双语主题席位命名与 `@mention` 解析、`AskTreeBudget` 与 `RoomRelayBudget`，配套跨语言 `room-conformance.json` 语料。
+  - `tool-plane`：异步 `fs.promises` 文件/搜索工具（`read_file`/`write_file`/`edit_file` 含 TOCTOU 哈希校验与 CRLF 适配/`delete_file`/`list_dir`/`glob`/`grep` 遵守 `read` deny 规则/`run_command` 含 `StringDecoder` UTF-8 防乱码与 PGID/进程树 kill）、UTF-8 码点安全的头尾保留 `prune` 与会话隔离 `LocalSpillStore` / `read_spill`、泛型洋葱中间件链 `Pipeline`、`WorkspaceSandbox`（大小写不敏感 `.git` 保护）、`PolicyEngine`、本地 stdio MCP 联邦代理。
+  - `transport`：Tailnet Direct WSS（指数退避重连 + 心跳 + `seq` 去重 + Ed25519 签名 + `probe.protocolVersion`/`features` 能力位辅助）、Zero-Install SSH（`--` 防参数注入 + stdin 传输 bootstrap 防 `ps` 泄露 Token）、LocalProcessChannel（全平台 `shell: false` 且不经任何 shell：Windows 上 npm/pnpm `.cmd` shim 解析到真实目标，非 shim 的 `.cmd` / `.bat` 包装脚本会被拒绝，从根上防 `cmd.exe` 参数注入）。
 - **远端轻量节点 (`apps/remote-node`)：Go 单二进制（`go 1.26+`）**
-  - 支持 `tailscale-serve`、`tailscaled-whois`、`pubkey`（Ed25519）与 `token` 鉴权模式，编译为 6 平台单文件零依赖二进制，支持 WSS 多路复用、异步控制面探测、会话归属隔离、事件环断点续传与失联会话自动回收。
+  - 支持 `tailscale-serve`、`tailscaled-whois`、`pubkey`（Ed25519）与 `token` 鉴权模式，编译为 6 平台单文件零依赖二进制，支持 WSS 多路复用、异步控制面探测（上报 `protocolVersion` 与 `features`：`sessionResume` / `mcpBridge` / `detachedTtl` / `hive`）、会话归属隔离、事件环断点续传、失联会话自动回收，以及 `internal/hive` 共享语料对拍实现。
 
 ### 9.2 目录结构
 
@@ -553,9 +554,10 @@ deny  = ["write(.git/**)", "read(.env)", "command(sudo *)"]
 │   └── cli/                  # [TS] CLI 入口（agent-remote / ar）：ui / acp / chat / exec / doctor / node
 ├── packages/
 │   ├── protocol/             # Hub↔UI、Hub↔RemoteNode 共享协议规范（JSON Schema / Zod + Go struct 对齐）
-│   ├── core/                 # Canonical Event、ModelCatalog、Effort 映射、Session/Config 模型
-│   ├── subagent-orchestrator/# 统一 Subagent 蓝图、原生编译器（Track 1）+ 跨主机省额度联邦调度（Track 2）
-│   ├── tool-plane/           # 本地核心工具集、Worktree 沙箱、Policy 权限网关、本地 MCP 联邦代理
+│   ├── core/                 # Canonical Event、ModelCatalog、Effort 映射、无 LLM 长对话压缩、Config 模型
+│   ├── hive/                 # Hive 群折叠器（room.ts）、Feed、5 帧 Node、主题席位命名、预算与共享一致性语料
+│   ├── subagent-orchestrator/# 统一 Subagent 蓝图、委派深度守卫、原生编译（Track 1）+ 跨主机联邦调度（Track 2）
+│   ├── tool-plane/           # 本地核心工具集、头尾裁剪与会话隔离 Spill、Pipeline、沙箱、Policy、MCP 联邦
 │   ├── transport/            # 三模传输层（tailnet-direct / tailscale-ssh / openssh）
 │   ├── acp-server/           # 标准 ACP v1 JSON-RPC Server（接入 Zed / JetBrains，同步透传动态 configOptions）
 │   └── drivers/

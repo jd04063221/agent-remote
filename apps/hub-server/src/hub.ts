@@ -34,13 +34,8 @@ import {
   type ThinkingEffort,
 } from "@agent-remote/protocol";
 import {
-  registerFederatedSubagentTools,
-  resolveSubagentPlans,
-  type FederatedSubagentCall,
-  type FederatedSubagentResult,
-} from "@agent-remote/subagent-orchestrator";
-import {
   LocalHttpMcpServer,
+  LocalSpillStore,
   LocalToolEngine,
   McpJsonRpcHandler,
   mountLocalMcpServersDetailed,
@@ -53,6 +48,15 @@ import {
   type PolicyRule,
   type StdioMcpClient,
 } from "@agent-remote/tool-plane";
+import {
+  registerFederatedSubagentTools,
+  resolveDepth,
+  resolveSubagentPlans,
+  type FederatedSubagentCall,
+  type FederatedSubagentResult,
+} from "@agent-remote/subagent-orchestrator";
+import type { HiveFrame, SeatRebindPatch } from "@agent-remote/hive";
+import { HiveRoomManager, type HiveSeatInput } from "./hive-manager.js";
 import {
   deriveEd25519PublicKey,
   generateApiKey,
@@ -107,6 +111,7 @@ interface ActiveTurn {
 
 interface ActiveRuntime {
   threadId: string;
+  sessionId: string;
   profileId: string;
   hostId: string;
   channel: RemoteSessionChannel;
@@ -158,6 +163,7 @@ export class AgentRemoteHub {
   readonly store: HubStore;
   readonly config: AgentRemoteConfig;
   readonly authToken: string;
+  readonly hive: HiveRoomManager;
   private readonly webDistDir?: string;
   private readonly appVersion: string;
 
@@ -201,6 +207,26 @@ export class AgentRemoteHub {
       crypto.randomBytes(32).toString("hex");
     this.config = loadAgentRemoteConfig({ globalPath: options.configPath });
     this.hydrateFromConfig(this.config);
+    try {
+      new LocalSpillStore().pruneStale(this.config.tool_plane.spill_ttl_hours * 3600_000);
+    } catch {
+      // Spill cleanup failure must never prevent Hub startup
+    }
+    this.hive = new HiveRoomManager({
+      nodeId: `hub-${crypto.randomBytes(3).toString("hex")}`,
+      store: this.store,
+      config: {
+        enabled: this.config.hive.enabled,
+        maxSeats: this.config.hive.max_seats,
+        roomBudget: this.config.hive.room_budget,
+        askBudget: this.config.hive.ask_budget,
+        roomTtlDays: this.config.hive.room_ttl_days,
+      },
+      createSeatThread: (input) => this.createThread(input),
+      wakeSeatThread: (threadId, prompt) => this.sendPrompt(threadId, { prompt }),
+      cancelSeatThread: (threadId) => this.cancelThread(threadId, true),
+      broadcast: (msg) => this.broadcast(msg),
+    });
     // Crash recovery: reset only threads with no live owning Hub instance, so a second Hub
     // sharing this SQLite file never cancels turns another running process still drives.
     this.store.resetStaleActiveThreads(this.instanceId);
@@ -359,6 +385,7 @@ export class AgentRemoteHub {
     if (options?.signal?.()?.aborted || !this.store.threadExists(threadId)) {
       return { approved: false, reason: "Cancelled by user" };
     }
+    const seatBinding = this.hive.getSeatBindingForThread(threadId);
     const enriched: ApprovalRequest = {
       ...req,
       threadId,
@@ -367,7 +394,12 @@ export class AgentRemoteHub {
             subagentName: options.subagentName,
             summary: `[subagent:${options.subagentName}] ${req.summary}`,
           }
-        : {}),
+        : seatBinding
+          ? {
+              subagentName: `hive:${seatBinding.seatName}`,
+              summary: `[Hive:${seatBinding.roomTitle}/${seatBinding.seatName}] ${req.summary}`,
+            }
+          : {}),
     };
 
     const waitingThread = this.store.updateThreadStatus(
@@ -762,6 +794,7 @@ export class AgentRemoteHub {
       blueprints: this.store.listBlueprints(),
       threads: this.store.listThreads(),
       pendingApprovals: Array.from(this.pendingApprovals.values()).map((a) => a.request),
+      hiveRooms: this.hive.listRoomSummaries(),
     };
   }
 
@@ -1467,6 +1500,7 @@ export class AgentRemoteHub {
         throw new TurnCancelledError();
       }
 
+      if (this.closed) return;
       this.flushStreamBuffer(threadId);
       if (!this.store.threadExists(threadId)) return;
 
@@ -1495,6 +1529,7 @@ export class AgentRemoteHub {
         }
       }
     } catch (err) {
+      if (this.closed) return;
       this.flushStreamBuffer(threadId);
       if (!this.store.threadExists(threadId)) return;
       const isCurrentTurn = this.activeTurns.get(threadId) === turn;
@@ -1611,6 +1646,8 @@ export class AgentRemoteHub {
     registerFederatedSubagentTools({
       engine,
       getPlans: resolveLivePlans,
+      depth: resolveDepth(thread.depth ?? 0, 0),
+      maxDepth: this.config.hub.max_subagent_depth,
       onOffloadedUsage: (inTok, outTok) => {
         if (inTok === 0 && outTok === 0) return;
         const updated = this.store.addThreadUsage(threadId, {
@@ -1625,6 +1662,10 @@ export class AgentRemoteHub {
         this.executeFederatedSubagent(this.store.getThread(threadId) ?? thread, call),
     });
 
+    if (this.config.hive.enabled) {
+      this.hive.registerToolsForThread(thread.id, engine);
+    }
+
     const initialDelegationGuidance = this.buildDelegationGuidanceForThread(thread, profile);
 
     // Collect prior locally stored conversation history (excluding the just-appended current user_message)
@@ -1633,7 +1674,11 @@ export class AgentRemoteHub {
       storedEvents.length > 0 && storedEvents[storedEvents.length - 1]?.kind === "user_message"
         ? storedEvents.slice(0, -1)
         : storedEvents;
-    const localHistoryContext = formatLocalHistoryContext(priorEvents);
+    const localHistoryContext = formatLocalHistoryContext(priorEvents, {
+      maxChars: this.config.compaction.max_chars,
+      keepTail: this.config.compaction.keep_tail,
+      summaryMaxChars: this.config.compaction.summary_max_chars,
+    });
 
     // Keep Claude's restored history out of `--append-system-prompt` CLI argv; deliver it
     // cleanly over JSON-RPC stdin (`pendingHistoryPrefix`) instead so untrusted model output
@@ -1799,6 +1844,7 @@ export class AgentRemoteHub {
 
     const rt: ActiveRuntime = {
       threadId,
+      sessionId,
       profileId: profile.id,
       hostId: host.id,
       channel,
@@ -2431,8 +2477,123 @@ export class AgentRemoteHub {
       if (pathname === "/api/search" && req.method === "GET") {
         const q = url.searchParams.get("q") ?? "";
         const limitRaw = Number(url.searchParams.get("limit") ?? 20);
-        const limit = Number.isFinite(limitRaw) ? limitRaw : 20;
-        return sendJson(res, 200, { query: q, results: this.store.searchEvents(q, limit) });
+        const offsetRaw = Number(url.searchParams.get("offset") ?? 0);
+        const threadId = url.searchParams.get("threadId")?.trim() || undefined;
+        const kind = url.searchParams.get("kind")?.trim() || undefined;
+        const results = this.store.searchEvents(q, {
+          limit: Number.isFinite(limitRaw) ? limitRaw : 20,
+          offset: Number.isFinite(offsetRaw) ? offsetRaw : 0,
+          threadId,
+          kind,
+        });
+        return sendJson(res, 200, { query: q, results });
+      }
+
+      // ---- Hive Rooms API ----
+      if (pathname === "/api/hive/rooms" && req.method === "GET") {
+        return sendJson(res, 200, { rooms: this.hive.listRoomSummaries() });
+      }
+
+      if (pathname === "/api/hive/rooms" && req.method === "POST") {
+        const body = (await readJsonBody(req)) as {
+          title: string;
+          prompt?: string;
+          workspaceRoot?: string;
+          each?: boolean;
+          relayBudget?: number;
+          seats: HiveSeatInput[];
+          firstSeatIds?: string[];
+        };
+        try {
+          const detail = await this.hive.openRoom({
+            title: body.title || "Hive Room",
+            prompt: body.prompt ?? "",
+            workspaceRoot: body.workspaceRoot || process.cwd(),
+            each: body.each,
+            relayBudget: body.relayBudget,
+            seats: body.seats ?? [],
+            firstSeatIds: body.firstSeatIds,
+          });
+          return sendJson(res, 200, { ok: true, room: detail, state: this.getFullState() });
+        } catch (err) {
+          return sendJson(res, 400, { error: (err as Error).message });
+        }
+      }
+
+      if (pathname === "/api/hive/second-look" && req.method === "POST") {
+        const body = (await readJsonBody(req)) as {
+          sourceThreadId: string;
+          reviewerProfileId: string;
+          note?: string;
+        };
+        try {
+          const detail = await this.hive.requestSecondLook(body);
+          return sendJson(res, 200, { ok: true, room: detail, state: this.getFullState() });
+        } catch (err) {
+          return sendJson(res, 400, { error: (err as Error).message });
+        }
+      }
+
+      if (pathname === "/api/hive/frames" && req.method === "POST") {
+        const body = (await readJsonBody(req)) as { peerId?: string; frames?: HiveFrame[] };
+        const peerId = body.peerId?.trim();
+        if (!peerId || !Array.isArray(body.frames)) {
+          return sendJson(res, 400, { error: "peerId and frames[] are required" });
+        }
+        const outbound = this.hive.exchangeFrames(peerId, body.frames);
+        return sendJson(res, 200, { ok: true, frames: outbound });
+      }
+
+      const hiveRoomMatch = /^\/api\/hive\/rooms\/([^/]+)(\/(say|tasks|answers|pause|seats))?$/.exec(pathname);
+      if (hiveRoomMatch) {
+        const roomId = decodeURIComponent(hiveRoomMatch[1]!);
+        const action = hiveRoomMatch[3];
+        try {
+          if (req.method === "GET" && !action) {
+            const untilRaw = url.searchParams.get("untilClock");
+            const untilClock =
+              untilRaw !== null && Number.isFinite(Number(untilRaw)) ? Number(untilRaw) : undefined;
+            const detail = this.hive.getRoomDetail(roomId, untilClock);
+            if (!detail) return sendJson(res, 404, { error: "Hive room not found" });
+            return sendJson(res, 200, detail);
+          }
+          if (req.method === "DELETE" && !action) {
+            const ok = this.hive.deleteRoom(roomId);
+            if (!ok) return sendJson(res, 404, { error: "Hive room not found" });
+            return sendJson(res, 200, { ok: true, state: this.getFullState() });
+          }
+          if (req.method === "POST" && action === "say") {
+            const body = (await readJsonBody(req)) as { text: string; to?: string[] };
+            const detail = await this.hive.humanSay(roomId, body);
+            return sendJson(res, 200, { ok: true, room: detail });
+          }
+          if (req.method === "POST" && action === "tasks") {
+            const body = (await readJsonBody(req)) as Parameters<HiveRoomManager["humanAddOrAssignTask"]>[1];
+            const detail = await this.hive.humanAddOrAssignTask(roomId, body);
+            return sendJson(res, 200, { ok: true, room: detail });
+          }
+          if (req.method === "POST" && action === "answers") {
+            const body = (await readJsonBody(req)) as { askId: string; optionId?: string; text?: string };
+            const detail = await this.hive.humanAnswerAsk(roomId, body);
+            return sendJson(res, 200, { ok: true, room: detail });
+          }
+          if (req.method === "POST" && action === "pause") {
+            const body = (await readJsonBody(req)) as { paused: boolean; relayBudget?: number; reason?: string };
+            const detail = this.hive.setRoomPause(roomId, body);
+            return sendJson(res, 200, { ok: true, room: detail });
+          }
+          if (req.method === "POST" && action === "seats") {
+            const body = (await readJsonBody(req)) as
+              | { action: "invite"; seat: HiveSeatInput }
+              | { action: "seatMode"; seatId: string; mode: string }
+              | { action: "seatRebind"; seatId: string; patch: SeatRebindPatch }
+              | { action: "seatRemove"; seatId: string };
+            const detail = await this.hive.updateSeat(roomId, body);
+            return sendJson(res, 200, { ok: true, room: detail });
+          }
+        } catch (err) {
+          return sendJson(res, 400, { error: (err as Error).message });
+        }
       }
 
       if (pathname === "/api/auth/keygen" && req.method === "POST") {
@@ -2644,6 +2805,10 @@ export class AgentRemoteHub {
         if (req.method === "DELETE" && !action) {
           this.discardStreamBuffer(threadId);
           this.cancelThread(threadId, true);
+          const existingRt = this.runtimes.get(threadId);
+          if (existingRt) {
+            existingRt.engine.spill.deleteSession(existingRt.sessionId);
+          }
           this.teardownRuntime(threadId);
           this.store.deleteThread(threadId);
           const state = this.getFullState();

@@ -9,6 +9,7 @@ import {
   loadAgentRemoteConfig,
   STARTER_CONFIG_TOML,
 } from "@agent-remote/core";
+import { reduceRoom, type HiveRecord } from "@agent-remote/hive";
 import {
   AgentRemoteHub,
   attachDriverSession,
@@ -443,6 +444,13 @@ async function main(): Promise<void> {
         `Node: ${ack.hostname} (${ack.os}/${ack.arch}) v${ack.nodeVersion} | RTT: ${rtt}ms | Peer: ${ack.peerUser ?? "n/a"}`,
       );
       console.log(`Sessions: ${probe.activeSessions}/${probe.maxSessions}`);
+      const featList = Object.entries(probe.features ?? {})
+        .filter(([, v]) => Number(v) >= 1)
+        .map(([k]) => k)
+        .join(", ");
+      console.log(
+        `Protocol: v${probe.protocolVersion ?? 1} | Features: ${featList || "base"}`,
+      );
       for (const a of probe.agents) {
         console.log(
           `  ${a.installed ? "✓" : "✗"} ${a.agent.padEnd(14)} (${a.binary}) ${a.installed ? a.version || a.binaryPath : "not installed"}`,
@@ -695,6 +703,106 @@ echo "Done! Connect via ${auth === "tailscale-serve" ? "wss://<your-host>.<your-
       process.exit(1);
     }
 
+    case "search": {
+      const cfg = loadAgentRemoteConfig();
+      const dbPath = getDefaultDbPath(getFlag("--db") ?? cfg.hub.db_path);
+      const query = args.slice(1).filter((a, i, arr) => {
+        if (a.startsWith("--")) return false;
+        const prev = arr[i - 1];
+        if (prev && ["--thread", "--kind", "--limit", "--offset", "--db"].includes(prev)) return false;
+        return true;
+      }).join(" ").trim();
+      if (!query) {
+        console.error(
+          'Usage: ar search "<query>" [--thread <id>] [--kind <kind>] [--limit 20] [--offset 0] [--db <sqlite>]',
+        );
+        process.exit(1);
+      }
+      const store = new HubStore(dbPath);
+      try {
+        const hits = store.searchEvents(query, {
+          threadId: getFlag("--thread"),
+          kind: getFlag("--kind"),
+          limit: Number(getFlag("--limit", "20")),
+          offset: Number(getFlag("--offset", "0")),
+        });
+        if (hits.length === 0) {
+          console.log(`No matches for "${query}" in ${dbPath}`);
+          break;
+        }
+        for (const h of hits) {
+          console.log(`[${h.threadId} #${h.eventId} ${h.kind}] ${h.snippet}`);
+        }
+      } finally {
+        store.close();
+      }
+      break;
+    }
+
+    case "hive": {
+      const cfg = loadAgentRemoteConfig();
+      const dbPath = getDefaultDbPath(getFlag("--db") ?? cfg.hub.db_path);
+      const sub = args[1] ?? "list";
+      const store = new HubStore(dbPath);
+      try {
+        if (sub === "list") {
+          const rooms = store.listHiveRoomMetas(false);
+          if (rooms.length === 0) {
+            console.log(`No Hive rooms in ${dbPath}`);
+            break;
+          }
+          console.log(`Hive Rooms (${dbPath}):`);
+          for (const rm of rooms) {
+            const state = reduceRoom(store.listHiveRecords<HiveRecord>(rm.id).map((r) => r.record));
+            const done = state.tasks.filter((t) => t.state === "done").length;
+            console.log(
+              `  ${rm.id}  [${rm.each ? "each" : "collab"}${rm.paused ? " paused" : ""}]  ${done}/${state.tasks.length} tasks  ${rm.turnsSinceHuman}/${rm.relayBudget} turns  ${state.title || rm.title}`,
+            );
+          }
+          break;
+        }
+        if (sub === "show") {
+          const roomId = args[2];
+          if (!roomId) {
+            console.error("Usage: ar hive show <roomId> [--db <sqlite>]");
+            process.exit(1);
+          }
+          const meta = store.getHiveRoomMeta(roomId);
+          if (!meta) {
+            console.error(`Hive room not found: ${roomId}`);
+            process.exit(1);
+          }
+          const state = reduceRoom(store.listHiveRecords<HiveRecord>(roomId).map((r) => r.record));
+          console.log(`Room: ${meta.id} — ${state.title || meta.title}`);
+          console.log(`Mode: ${state.each ? "each" : "collab"} | Paused: ${state.paused} | Turns: ${meta.turnsSinceHuman}/${meta.relayBudget}`);
+          console.log(`Seats (${state.seats.length}):`);
+          for (const s of state.seats) {
+            console.log(`  ${s.id}  ${(s.name ?? s.label ?? s.agent).padEnd(12)}  ${s.agent}@${s.node}  mode=${s.mode ?? "default"}`);
+          }
+          console.log(`Tasks (${state.tasks.length}):`);
+          for (const t of state.tasks) {
+            console.log(`  [${t.state}] ${t.id} ${t.title}${t.seat ? ` (${t.seat})` : ""}`);
+          }
+          if (state.asks.length > 0) {
+            console.log(`Asks (${state.asks.length}):`);
+            for (const a of state.asks) {
+              console.log(`  ${a.id} [${a.answeredBy ? `answered by ${a.answeredBy}` : "pending"}] ${a.title}`);
+            }
+          }
+          console.log(`Recent Messages (${Math.min(10, state.messages.length)}/${state.messages.length}):`);
+          for (const m of state.messages.slice(-10)) {
+            console.log(`  ${m.by}: ${m.text.replace(/\s+/g, " ").slice(0, 140)}`);
+          }
+          break;
+        }
+        console.error("Usage: ar hive <list|show <roomId>> [--db <sqlite>]");
+        process.exit(1);
+      } finally {
+        store.close();
+      }
+      break;
+    }
+
     case "--version":
     case "-v":
     case "version": {
@@ -710,6 +818,8 @@ Commands:
   ar ui [--port 3775] [--host 127.0.0.1]       Start Local Hub + t3code-style Web Workbench
   ar chat [--resume <id> | --profile <id>]     Interactive chat (shared local SQLite + --ephemeral)
   ar threads [--limit 25] [--db <sqlite>]      List locally persisted threads shared by CLI & Web
+  ar search "<query>" [--thread <id>]          Full-text search local thread history (FTS5)
+  ar hive <list|show <roomId>> [--db <sqlite>] Inspect persisted Hive collaboration rooms
   ar hub [--port 3775] [--db <sqlite>]         Start Local Hub Server
   ar exec --endpoint <ws> -p "<prompt>"        Headless remote execution with local tools
   ar acp --endpoint <ws> [options]             Run standard ACP stdio bridge (Zed/JetBrains)

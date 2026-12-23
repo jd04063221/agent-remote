@@ -5,430 +5,214 @@
     {
       "name": "single seat finishes one task",
       "records": [
-        {
-          "id": "r1",
-          "at": [
-            1,
-            "nodeA"
-          ],
-          "time": "2026-01-01T00:00:00Z",
-          "by": "human",
-          "type": "open",
-          "title": "重构鉴权",
-          "cwd": "/w/app"
-        },
-        {
-          "id": "r2",
-          "at": [
-            2,
-            "nodeA"
-          ],
-          "time": "2026-01-01T00:00:01Z",
-          "by": "human",
-          "type": "seat",
-          "seat": {
-            "id": "s1",
-            "agent": "opencode",
-            "node": "nodeA",
-            "label": "蜜源"
-          }
-        },
-        {
-          "id": "r3",
-          "at": [
-            3,
-            "nodeA"
-          ],
-          "time": "2026-01-01T00:00:02Z",
-          "by": "human",
-          "type": "add",
-          "task": {
-            "id": "t1",
-            "title": "迁移会话表",
-            "steps": [
-              "读代码",
-              "改 schema",
-              "跑测试"
-            ],
-            "for": "s1"
-          }
-        },
-        {
-          "id": "r4",
-          "at": [
-            4,
-            "nodeA"
-          ],
-          "time": "2026-01-01T00:00:03Z",
-          "by": "s1",
-          "type": "task",
-          "taskId": "t1",
-          "on": "r3",
-          "change": {
-            "state": "doing",
-            "seat": "s1",
-            "stepIndex": 1
-          }
-        },
-        {
-          "id": "r5",
-          "at": [
-            5,
-            "nodeA"
-          ],
-          "time": "2026-01-01T00:00:04Z",
-          "by": "s1",
-          "type": "task",
-          "taskId": "t1",
-          "on": "r4",
-          "change": {
-            "state": "done",
-            "stepIndex": 3,
-            "made": [
-              "db/migrate.sql"
-            ],
-            "report": {
-              "summary": "迁移完成",
-              "checks": [
-                {
-                  "name": "go test",
-                  "state": "passed"
-                }
-              ]
-            }
-          }
-        },
-        {
-          "id": "r6",
-          "at": [
-            6,
-            "nodeA"
-          ],
-          "time": "2026-01-01T00:00:05Z",
-          "by": "s1",
-          "type": "say",
-          "text": "结论：迁移完成",
-          "to": [
-            "human"
-          ]
-        }
+        { "id": "r1", "at": [1, "nodeA"], "time": "2026-01-01T00:00:00Z", "by": "human", "type": "open", "title": "重构鉴权", "cwd": "/w/app" },
+        { "id": "r2", "at": [2, "nodeA"], "time": "2026-01-01T00:00:01Z", "by": "human", "type": "seat", "seat": { "id": "s1", "agent": "opencode", "node": "nodeA", "label": "蜜源" } },
+        { "id": "r3", "at": [3, "nodeA"], "time": "2026-01-01T00:00:02Z", "by": "human", "type": "add", "task": { "id": "t1", "title": "迁移会话表", "steps": ["读代码", "改 schema", "跑测试"], "for": "s1" } },
+        { "id": "r4", "at": [4, "nodeA"], "time": "2026-01-01T00:00:03Z", "by": "s1", "type": "task", "taskId": "t1", "on": "r3", "change": { "state": "doing", "seat": "s1", "stepIndex": 1 } },
+        { "id": "r5", "at": [5, "nodeA"], "time": "2026-01-01T00:00:04Z", "by": "s1", "type": "task", "taskId": "t1", "on": "r4", "change": { "state": "done", "stepIndex": 3, "made": ["db/migrate.sql"], "report": { "summary": "迁移完成", "checks": [{ "name": "go test", "state": "passed" }] } } },
+        { "id": "r6", "at": [6, "nodeA"], "time": "2026-01-01T00:00:05Z", "by": "s1", "type": "say", "text": "结论：迁移完成", "to": ["human"] }
       ],
       "assert": [
-        {
-          "path": "title",
-          "equals": "重构鉴权"
-        },
-        {
-          "path": "each",
-          "equals": false
-        },
-        {
-          "path": "seats/0/id",
-          "equals": "s1"
-        },
-        {
-          "path": "seats/0/label",
-          "equals": "蜜源"
-        },
-        {
-          "path": "tasks/0/title",
-          "equals": "迁移会话表"
-        },
-        {
-          "path": "tasks/0/steps/2",
-          "equals": "跑测试"
-        },
-        {
-          "path": "tasks/0/for",
-          "equals": "s1"
-        },
-        {
-          "path": "tasks/0/state",
-          "equals": "done"
-        },
-        {
-          "path": "tasks/0/stepIndex",
-          "equals": 3
-        },
-        {
-          "path": "tasks/0/made/0",
-          "equals": "db/migrate.sql"
-        },
-        {
-          "path": "tasks/0/report/checks/0/state",
-          "equals": "passed"
-        },
-        {
-          "path": "tasks/0/history/0/recordId",
-          "equals": "r4"
-        },
-        {
-          "path": "tasks/0/history/1/recordId",
-          "equals": "r5"
-        },
-        {
-          "path": "messages/0/text",
-          "equals": "结论：迁移完成"
-        }
+        { "path": "title", "equals": "重构鉴权" },
+        { "path": "each", "equals": false },
+        { "path": "seats/0/id", "equals": "s1" },
+        { "path": "seats/0/label", "equals": "蜜源" },
+        { "path": "tasks/0/title", "equals": "迁移会话表" },
+        { "path": "tasks/0/steps/2", "equals": "跑测试" },
+        { "path": "tasks/0/for", "equals": "s1" },
+        { "path": "tasks/0/seat", "equals": "s1" },
+        { "path": "tasks/0/state", "equals": "done" },
+        { "path": "tasks/0/stepIndex", "equals": 3 },
+        { "path": "tasks/0/made/0", "equals": "db/migrate.sql" },
+        { "path": "tasks/0/report/checks/0/state", "equals": "passed" },
+        { "path": "tasks/0/history/0/recordId", "equals": "r4" },
+        { "path": "tasks/0/history/1/recordId", "equals": "r5" },
+        { "path": "messages/0/text", "equals": "结论：迁移完成" }
       ],
       "permutations": 8
     },
     {
       "name": "concurrent task edits: done wins over more steps",
       "records": [
-        {
-          "id": "r1",
-          "at": [
-            1,
-            "nodeA"
-          ],
-          "time": "t",
-          "by": "human",
-          "type": "open",
-          "title": "并发",
-          "each": false
-        },
-        {
-          "id": "r2",
-          "at": [
-            2,
-            "nodeA"
-          ],
-          "time": "t",
-          "by": "human",
-          "type": "add",
-          "task": {
-            "id": "t1",
-            "title": "同一件事",
-            "steps": [
-              "a",
-              "b",
-              "c"
-            ]
-          }
-        },
-        {
-          "id": "r3",
-          "at": [
-            4,
-            "nodeA"
-          ],
-          "time": "t",
-          "by": "s1",
-          "type": "task",
-          "taskId": "t1",
-          "on": "r2",
-          "change": {
-            "state": "doing",
-            "stepIndex": 3
-          }
-        },
-        {
-          "id": "r4",
-          "at": [
-            4,
-            "nodeB"
-          ],
-          "time": "t",
-          "by": "s2",
-          "type": "task",
-          "taskId": "t1",
-          "on": "r2",
-          "change": {
-            "state": "done",
-            "stepIndex": 1
-          }
-        }
+        { "id": "r1", "at": [1, "nodeA"], "time": "t", "by": "human", "type": "open", "title": "并发", "each": false },
+        { "id": "r2", "at": [2, "nodeA"], "time": "t", "by": "human", "type": "add", "task": { "id": "t1", "title": "同一件事", "steps": ["a", "b", "c"] } },
+        { "id": "r3", "at": [4, "nodeA"], "time": "t", "by": "s1", "type": "task", "taskId": "t1", "on": "r2", "change": { "state": "doing", "stepIndex": 3 } },
+        { "id": "r4", "at": [4, "nodeB"], "time": "t", "by": "s2", "type": "task", "taskId": "t1", "on": "r2", "change": { "state": "done", "stepIndex": 1 } }
       ],
       "assert": [
-        {
-          "path": "tasks/0/state",
-          "equals": "done"
-        },
-        {
-          "path": "tasks/0/stepIndex",
-          "equals": 1
-        },
-        {
-          "path": "tasks/0/currentRecordId",
-          "equals": "r4"
-        },
-        {
-          "path": "tasks/0/history/0/recordId",
-          "equals": "r3"
-        },
-        {
-          "path": "tasks/0/history/0/applied",
-          "equals": false
-        },
-        {
-          "path": "tasks/0/history/1/applied",
-          "equals": true
-        }
+        { "path": "tasks/0/state", "equals": "done" },
+        { "path": "tasks/0/stepIndex", "equals": 1 },
+        { "path": "tasks/0/currentRecordId", "equals": "r4" },
+        { "path": "tasks/0/history/0/recordId", "equals": "r3" },
+        { "path": "tasks/0/history/0/applied", "equals": false },
+        { "path": "tasks/0/history/1/applied", "equals": true }
       ],
       "permutations": 12
     },
     {
       "name": "duplicate delivery converges",
       "records": [
-        {
-          "id": "r1",
-          "at": [
-            1,
-            "n"
-          ],
-          "time": "t",
-          "by": "human",
-          "type": "open",
-          "title": "重复投递"
-        },
-        {
-          "id": "r2",
-          "at": [
-            2,
-            "n"
-          ],
-          "time": "t",
-          "by": "human",
-          "type": "add",
-          "task": {
-            "id": "t1",
-            "title": "任务"
-          }
-        },
-        {
-          "id": "r3",
-          "at": [
-            3,
-            "n"
-          ],
-          "time": "t",
-          "by": "s1",
-          "type": "task",
-          "taskId": "t1",
-          "change": {
-            "state": "doing"
-          }
-        },
-        {
-          "id": "r3",
-          "at": [
-            3,
-            "n"
-          ],
-          "time": "t",
-          "by": "s1",
-          "type": "task",
-          "taskId": "t1",
-          "change": {
-            "state": "doing"
-          }
-        }
+        { "id": "r1", "at": [1, "n"], "time": "t", "by": "human", "type": "open", "title": "重复投递" },
+        { "id": "r2", "at": [2, "n"], "time": "t", "by": "human", "type": "add", "task": { "id": "t1", "title": "任务" } },
+        { "id": "r3", "at": [3, "n"], "time": "t", "by": "s1", "type": "task", "taskId": "t1", "change": { "state": "doing" } },
+        { "id": "r3", "at": [3, "n"], "time": "t", "by": "s1", "type": "task", "taskId": "t1", "change": { "state": "doing" } }
       ],
       "assert": [
-        {
-          "path": "tasks/0/state",
-          "equals": "doing"
-        },
-        {
-          "path": "recordCount",
-          "equals": 3
-        },
-        {
-          "path": "duplicateCount",
-          "equals": 1
-        }
+        { "path": "tasks/0/state", "equals": "doing" },
+        { "path": "recordCount", "equals": 3 },
+        { "path": "duplicateCount", "equals": 1 }
       ]
     },
     {
       "name": "answers are idempotent and the earliest wins",
       "records": [
-        {
-          "id": "r1",
-          "at": [
-            1,
-            "n"
-          ],
-          "time": "t",
-          "by": "human",
-          "type": "open",
-          "title": "审批"
-        },
-        {
-          "id": "r2",
-          "at": [
-            2,
-            "n"
-          ],
-          "time": "t",
-          "by": "s1",
-          "type": "ask",
-          "ask": {
-            "id": "a1",
-            "kind": "permission",
-            "title": "允许写入 db/?",
-            "options": [
-              {
-                "id": "allow-once",
-                "label": "这次允许",
-                "kind": "allow-once"
-              },
-              {
-                "id": "reject",
-                "label": "拒绝",
-                "kind": "reject"
-              }
-            ]
-          }
-        },
-        {
-          "id": "r3",
-          "at": [
-            5,
-            "nodeB"
-          ],
-          "time": "t",
-          "by": "human",
-          "type": "answer",
-          "askId": "a1",
-          "optionId": "allow-once"
-        },
-        {
-          "id": "r4",
-          "at": [
-            5,
-            "nodeA"
-          ],
-          "time": "t",
-          "by": "human",
-          "type": "answer",
-          "askId": "a1",
-          "optionId": "reject"
-        }
+        { "id": "r1", "at": [1, "n"], "time": "t", "by": "human", "type": "open", "title": "审批" },
+        { "id": "r2", "at": [2, "n"], "time": "t", "by": "s1", "type": "ask", "ask": { "id": "a1", "kind": "permission", "title": "允许写入 db/?", "options": [{ "id": "allow-once", "label": "这次允许", "kind": "allow-once" }, { "id": "reject", "label": "拒绝", "kind": "reject" }] } },
+        { "id": "r3", "at": [5, "nodeB"], "time": "t", "by": "human", "type": "answer", "askId": "a1", "optionId": "allow-once" },
+        { "id": "r4", "at": [5, "nodeA"], "time": "t", "by": "human", "type": "answer", "askId": "a1", "optionId": "reject" }
       ],
       "assert": [
-        {
-          "path": "asks/0/id",
-          "equals": "a1"
-        },
-        {
-          "path": "asks/0/answeredBy",
-          "equals": "human"
-        },
-        {
-          "path": "asks/0/answeredRecordId",
-          "equals": "r4"
-        },
-        {
-          "path": "asks/0/optionId",
-          "equals": "reject"
-        },
-        {
-          "path": "asks/0/ignoredAnswers/0/recordId",
-          "equals": "r3"
-        }
+        { "path": "asks/0/id", "equals": "a1" },
+        { "path": "asks/0/answeredBy", "equals": "human" },
+        { "path": "asks/0/answeredRecordId", "equals": "r4" },
+        { "path": "asks/0/optionId", "equals": "reject" },
+        { "path": "asks/0/ignoredAnswers/0/recordId", "equals": "r3" }
       ],
       "permutations": 10
+    },
+    {
+      "name": "causal fork keeps earlier done finish in others",
+      "records": [
+        { "id": "r1", "at": [1, "a"], "time": "t1", "by": "human", "type": "open", "title": "双分支" },
+        { "id": "r2", "at": [2, "a"], "time": "t2", "by": "human", "type": "add", "task": { "id": "t1", "title": "实现缓存" } },
+        { "id": "r3", "at": [3, "a"], "time": "t3", "by": "s1", "type": "task", "taskId": "t1", "on": "r2", "change": { "state": "doing", "seat": "s1", "stepIndex": 1 } },
+        { "id": "r4", "at": [4, "a"], "time": "t4", "by": "s1", "type": "task", "taskId": "t1", "on": "r3", "change": { "state": "done", "stepIndex": 2, "report": { "summary": "方案A" } } },
+        { "id": "r5", "at": [3, "b"], "time": "t3b", "by": "s2", "type": "task", "taskId": "t1", "on": "r2", "change": { "state": "doing", "seat": "s2", "stepIndex": 1 } },
+        { "id": "r6", "at": [4, "b"], "time": "t4b", "by": "s2", "type": "task", "taskId": "t1", "on": "r5", "change": { "state": "done", "stepIndex": 3, "report": { "summary": "方案B" } } }
+      ],
+      "assert": [
+        { "path": "tasks/0/state", "equals": "done" },
+        { "path": "tasks/0/seat", "equals": "s2" },
+        { "path": "tasks/0/stepIndex", "equals": 3 },
+        { "path": "tasks/0/report/summary", "equals": "方案B" },
+        { "path": "tasks/0/others/0/recordId", "equals": "r4" },
+        { "path": "tasks/0/others/0/summary", "equals": "方案A" }
+      ],
+      "permutations": 12
+    },
+    {
+      "name": "concurrent equal-rank done picks earlier record id",
+      "records": [
+        { "id": "r1", "at": [1, "a"], "time": "t", "by": "human", "type": "open", "title": "tie" },
+        { "id": "r2", "at": [2, "a"], "time": "t", "by": "human", "type": "add", "task": { "id": "t1", "title": "task" } },
+        { "id": "r3_a", "at": [3, "a"], "time": "t", "by": "s1", "type": "task", "taskId": "t1", "on": "r2", "change": { "state": "done", "stepIndex": 1, "report": { "summary": "first" } } },
+        { "id": "r3_b", "at": [3, "b"], "time": "t", "by": "s2", "type": "task", "taskId": "t1", "on": "r2", "change": { "state": "done", "stepIndex": 1, "report": { "summary": "second" } } }
+      ],
+      "assert": [
+        { "path": "tasks/0/currentRecordId", "equals": "r3_a" },
+        { "path": "tasks/0/report/summary", "equals": "first" },
+        { "path": "tasks/0/others/0/recordId", "equals": "r3_b" }
+      ],
+      "permutations": 8
+    },
+    {
+      "name": "seat first-wins, seatMode, seatRebind, and seatRemove tombstone",
+      "records": [
+        { "id": "r1", "at": [1, "a"], "time": "t", "by": "human", "type": "open", "title": "席位" },
+        { "id": "r2", "at": [2, "a"], "time": "t", "by": "human", "type": "seat", "seat": { "id": "s1", "agent": "claude", "node": "a", "name": "琥珀", "mode": "default" } },
+        { "id": "r3", "at": [3, "b"], "time": "t", "by": "human", "type": "seat", "seat": { "id": "s1", "agent": "codex", "node": "b", "name": "覆盖无效" } },
+        { "id": "r4", "at": [4, "a"], "time": "t", "by": "human", "type": "seatMode", "seatId": "s1", "mode": "accept-edits" },
+        { "id": "r5", "at": [5, "a"], "time": "t", "by": "human", "type": "seatRebind", "seatId": "s1", "patch": { "model": "sonnet", "cwd": null } },
+        { "id": "r6", "at": [6, "a"], "time": "t", "by": "human", "type": "seat", "seat": { "id": "s2", "agent": "opencode", "node": "a", "name": "玛瑙" } },
+        { "id": "r7", "at": [7, "a"], "time": "t", "by": "human", "type": "seatRemove", "seatId": "s2" }
+      ],
+      "assert": [
+        { "path": "seats/0/id", "equals": "s1" },
+        { "path": "seats/0/agent", "equals": "claude" },
+        { "path": "seats/0/name", "equals": "琥珀" },
+        { "path": "seats/0/mode", "equals": "accept-edits" },
+        { "path": "seats/0/model", "equals": "sonnet" },
+        { "path": "seats/1", "equals": null }
+      ],
+      "permutations": 10
+    },
+    {
+      "name": "clearing seat assignment with null",
+      "records": [
+        { "id": "r1", "at": [1, "a"], "time": "t", "by": "human", "type": "open", "title": "drop" },
+        { "id": "r2", "at": [2, "a"], "time": "t", "by": "human", "type": "add", "task": { "id": "t1", "title": "x" } },
+        { "id": "r3", "at": [3, "a"], "time": "t", "by": "s1", "type": "task", "taskId": "t1", "on": "r2", "change": { "state": "doing", "seat": "s1" } },
+        { "id": "r4", "at": [4, "a"], "time": "t", "by": "s1", "type": "task", "taskId": "t1", "on": "r3", "change": { "state": "open", "seat": null, "why": "blocked" } }
+      ],
+      "assert": [
+        { "path": "tasks/0/state", "equals": "open" },
+        { "path": "tasks/0/seat", "equals": null },
+        { "path": "tasks/0/why", "equals": "blocked" }
+      ],
+      "permutations": 8
+    },
+    {
+      "name": "early answer before ask still binds",
+      "records": [
+        { "id": "r1", "at": [1, "a"], "time": "t", "by": "human", "type": "open", "title": "clock skew" },
+        { "id": "r2", "at": [2, "b"], "time": "t", "by": "human", "type": "answer", "askId": "a1", "text": "同意" },
+        { "id": "r3", "at": [5, "a"], "time": "t", "by": "s1", "type": "ask", "ask": { "id": "a1", "kind": "question", "title": "继续吗?", "free": true } }
+      ],
+      "assert": [
+        { "path": "asks/0/id", "equals": "a1" },
+        { "path": "asks/0/answeredBy", "equals": "human" },
+        { "path": "asks/0/answerText", "equals": "同意" }
+      ],
+      "permutations": 6
+    },
+    {
+      "name": "paused, deleted, trouble, afresh, and finished count",
+      "records": [
+        { "id": "r1", "at": [1, "a"], "time": "t1", "by": "human", "type": "open", "title": "生命周期" },
+        { "id": "r2", "at": [2, "a"], "time": "t2", "by": "s1", "type": "trouble", "seatId": "s1", "text": "CLI crashed" },
+        { "id": "r3", "at": [3, "a"], "time": "t3", "by": "human", "type": "afresh", "seatId": "s1", "note": "Restarted" },
+        { "id": "r4", "at": [4, "a"], "time": "t4", "by": "human", "type": "paused", "paused": true, "reason": "relay_limit_reached" },
+        { "id": "r5", "at": [5, "a"], "time": "t5", "by": "s1", "type": "finished", "summary": "all done", "count": 2 },
+        { "id": "r6", "at": [6, "a"], "time": "t6", "by": "human", "type": "deleted" }
+      ],
+      "assert": [
+        { "path": "paused", "equals": true },
+        { "path": "pausedReason", "equals": "relay_limit_reached" },
+        { "path": "deleted", "equals": true },
+        { "path": "messages/0/kind", "equals": "trouble" },
+        { "path": "messages/1/kind", "equals": "afresh" },
+        { "path": "finished/count", "equals": 2 },
+        { "path": "finished/summary", "equals": "all done" }
+      ],
+      "permutations": 8
+    },
+    {
+      "name": "unknown task state and disconnected cycles cannot hijack task",
+      "records": [
+        { "id": "r1", "at": [1, "a"], "time": "t", "by": "human", "type": "open", "title": "safety" },
+        { "id": "r2", "at": [2, "a"], "time": "t", "by": "human", "type": "add", "task": { "id": "t1", "title": "safe" } },
+        { "id": "r3", "at": [3, "a"], "time": "t", "by": "s1", "type": "task", "taskId": "t1", "on": "r2", "change": { "state": "doing", "stepIndex": 1 } },
+        { "id": "r4", "at": [4, "a"], "time": "t", "by": "s1", "type": "task", "taskId": "t1", "on": "r3", "change": { "state": "bogus_state", "stepIndex": 2 } },
+        { "id": "r5", "at": [5, "b"], "time": "t", "by": "s2", "type": "task", "taskId": "t1", "on": "r6", "change": { "state": "done", "stepIndex": 9 } },
+        { "id": "r6", "at": [6, "b"], "time": "t", "by": "s2", "type": "task", "taskId": "t1", "on": "r5", "change": { "state": "done", "stepIndex": 9 } }
+      ],
+      "assert": [
+        { "path": "tasks/0/state", "equals": "doing" },
+        { "path": "tasks/0/stepIndex", "equals": 2 }
+      ],
+      "permutations": 8
+    },
+    {
+      "name": "empty first open title stays frozen",
+      "records": [
+        { "id": "r1", "at": [1, "a"], "time": "t", "by": "human", "type": "open", "title": "", "cwd": "/first" },
+        { "id": "r2", "at": [2, "a"], "time": "t", "by": "human", "type": "open", "title": "Later", "cwd": "/second" }
+      ],
+      "assert": [
+        { "path": "title", "equals": "" },
+        { "path": "cwd", "equals": "/second" }
+      ],
+      "permutations": 4
     }
   ]
 }

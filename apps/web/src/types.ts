@@ -166,6 +166,147 @@ export interface QuotaSnapshot {
   fetchedAt: string;
 }
 
+export interface SearchResultItem {
+  threadId: string;
+  eventId: number;
+  kind: string;
+  snippet: string;
+}
+
+export interface HiveRoomSummary {
+  id: string;
+  title: string;
+  workspaceRoot: string;
+  each: boolean;
+  paused: boolean;
+  pausedReason?: string;
+  relayBudget: number;
+  turnsSinceHuman: number;
+  seatCount: number;
+  taskCount: number;
+  doneTaskCount: number;
+  pendingAskCount: number;
+  maxClock: number;
+  finished?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface HiveSeat {
+  id: string;
+  agent: string;
+  node: string;
+  label?: string;
+  name?: string;
+  cwd?: string;
+  mode?: string;
+  model?: string;
+  effort?: ThinkingEffort;
+  profileId?: string;
+  hostId?: string;
+  threadId?: string;
+}
+
+export interface HiveTaskCheck {
+  name: string;
+  state: "passed" | "failed" | "skipped";
+}
+
+export interface HiveTaskReport {
+  summary?: string;
+  changed?: string[];
+  checks?: HiveTaskCheck[];
+  remaining?: string[];
+}
+
+export interface HiveTask {
+  id: string;
+  title: string;
+  details?: string;
+  steps: string[];
+  needs: string[];
+  for?: string;
+  state: "open" | "doing" | "need" | "done" | "dropped";
+  seat?: string;
+  stepIndex: number;
+  made: string[];
+  madeFiles?: Array<{ path: string; size: number; host: string }>;
+  report?: HiveTaskReport;
+  note?: string;
+  question?: string;
+  options?: string[];
+  answer?: string;
+  why?: string;
+  currentRecordId: string;
+  others: Array<{ recordId: string; by: string; summary?: string }>;
+}
+
+export interface HiveMessage {
+  recordId: string;
+  by: string;
+  at: readonly [number, string];
+  time: string;
+  text: string;
+  to?: string[];
+  about?: string;
+  start?: boolean;
+  seatId?: string;
+  kind: "say" | "trouble" | "afresh";
+}
+
+export interface HiveAsk {
+  id: string;
+  kind: "permission" | "question";
+  title: string;
+  text?: string;
+  options: Array<{ id: string; label: string; kind?: string }>;
+  free: boolean;
+  taskId?: string;
+  by?: string;
+  answeredBy?: string;
+  optionId?: string;
+  answerText?: string;
+}
+
+export interface HiveRoomDetail {
+  meta: {
+    id: string;
+    title: string;
+    workspaceRoot: string;
+    each: boolean;
+    paused: boolean;
+    deleted: boolean;
+    relayBudget: number;
+    turnsSinceHuman: number;
+    createdAt: string;
+    updatedAt: string;
+  };
+  state: {
+    title: string;
+    cwd?: string;
+    each: boolean;
+    paused: boolean;
+    pausedReason?: string;
+    deleted: boolean;
+    seats: HiveSeat[];
+    tasks: HiveTask[];
+    messages: HiveMessage[];
+    asks: HiveAsk[];
+    finished?: { by: string; summary?: string; count?: number };
+    recordCount: number;
+    duplicateCount: number;
+  };
+  maxClock: number;
+  seatsRuntime: Record<
+    string,
+    {
+      threadId?: string;
+      status: "idle" | "running" | "waiting_approval" | "error" | "detached";
+      unreadCount: number;
+    }
+  >;
+}
+
 export interface HubStateSnapshot {
   localEnv?: {
     version?: string;
@@ -180,4 +321,5 @@ export interface HubStateSnapshot {
   blueprints: SubagentBlueprint[];
   threads: ThreadState[];
   pendingApprovals: ApprovalRequest[];
+  hiveRooms?: HiveRoomSummary[];
 }

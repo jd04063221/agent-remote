@@ -265,6 +265,7 @@ func RunHostProbe(ctx context.Context, activeSessions, maxSessions int) protocol
 			"sessionResume": 1,
 			"mcpBridge":     1,
 			"detachedTtl":   1,
+			"hive":          1,
 		},
 	}
 }

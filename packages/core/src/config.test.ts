@@ -31,4 +31,17 @@ describe("TOML configuration loader", () => {
     });
     expect(parsePermissionRuleExpr("invalid-rule", "allow")).toBeNull();
   });
+
+  it("populates defaults for hive, compaction, tool_plane, and max_subagent_depth", () => {
+    const cfg = parseConfigToml("");
+    expect(cfg.hub.max_subagent_depth).toBe(2);
+    expect(cfg.hive.enabled).toBe(true);
+    expect(cfg.hive.max_seats).toBe(16);
+    expect(cfg.hive.room_budget).toBe(60);
+    expect(cfg.hive.ask_budget).toBe(20);
+    expect(cfg.hive.room_ttl_days).toBe(30);
+    expect(cfg.compaction.max_chars).toBe(24_000);
+    expect(cfg.compaction.keep_tail).toBe(10);
+    expect(cfg.tool_plane.spill_ttl_hours).toBe(24);
+  });
 });

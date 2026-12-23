@@ -37,10 +37,11 @@ export const DEFAULT_MAX_CHARS = 24_000;
 export const DEFAULT_KEEP_TAIL = 10;
 export const DEFAULT_SUMMARY_MAX_CHARS = 2_000;
 
-/** 取结论行：多行文本只取第一行非空内容。 */
+/** 取结论行：多行文本只取第一行非空内容，按 Unicode 码点截断不拆代理对。 */
 export function firstLine(text: string, max = 180): string {
   const line = text.split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 0) ?? "";
-  return line.length > max ? line.slice(0, max - 1) + "…" : line;
+  const chars = Array.from(line);
+  return chars.length > max ? chars.slice(0, Math.max(0, max - 1)).join("") + "…" : line;
 }
 
 function roleTag(turn: HistoryTurn): string {
