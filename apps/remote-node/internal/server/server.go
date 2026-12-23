@@ -27,7 +27,7 @@ import (
 	"github.com/jd04063221/agent-remote/apps/remote-node/internal/ringbuf"
 )
 
-const NodeVersion = "0.1.5-e"
+const NodeVersion = "0.1.6"
 
 type Config struct {
 	Auth               *auth.Authenticator

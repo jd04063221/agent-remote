@@ -73,7 +73,7 @@ function resolveDesktopDisplayVersion(): string {
   } catch {
     // ignore read error
   }
-  return app.getVersion() || "0.1.5-e";
+  return app.getVersion() || "0.1.6";
 }
 
 const resolvedVersion = resolveDesktopDisplayVersion();

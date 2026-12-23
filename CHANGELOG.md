@@ -4,7 +4,7 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.1.6] - 2026-12-23
 
 ### 新增（Added）
 - **完整 Hive 多 Agent 协作群模式（对标 `dsh-Go`）**：
@@ -16,7 +16,7 @@
 
 ### 修复与加固（Fixed & Security）
 - **修复 `@agent-remote/hive` 房间折叠器算法缺陷**：将扁平 `base` 分组改为与 `dsh-Go` 一致的因果链 DFS `follow()` 叠加折叠（保留未重复字段、隔离 `on` 环与非法状态、非胜出分支 `done` 写入 `others`）；修复 `compareRecords` 全序比较、`nextLamport(records, node)`、早到 `answer` 绑定、`seat` 先占先得、`open` 首条标题冻结、`seat: null` 清空与 `report` 深拷贝。
-- **加固 `tool-plane` 输出保留与 Spill 生命周期**：`LocalSpillStore` 强制按 `sessionId` 摘要隔离读取、支持 >512KB UTF-8 码点安全分段读取、修正取回提示仅使用 `read_spill`、新增 `deleteSession` 与 `pruneStale`；`list_dir`/`glob`/`grep`/`run_command`（4MiB 捕获上限）全面接入 spill 与头尾保留；`read_spill` 送审目标改为 `spill:<basename>`；线程删除时自动清理 spill 目录。
+- **加固 `tool-plane` 输出保留与 Spill 生命周期**：`LocalSpillStore` 强制按 `sessionId` 摘要隔离读取、支持 >512KB UTF-8 码点安全分段读取、修正取回提示仅使用 `read_spill`、`safeSegment` 改用线性字符扫描（消除 `js/polynomial-redos` 告警）、新增 `deleteSession` 与 `pruneStale`；`list_dir`/`glob`/`grep`/`run_command`（4MiB 捕获上限）全面接入 spill 与头尾保留；`read_spill` 送审目标改为 `spill:<basename>`；线程删除时自动清理 spill 目录。
 - **修复 `subagent-orchestrator` 委派深度**：`call_remote_model` 补充 `canDelegate` 深度上限校验并传递 `depth`；`threads` 表新增 `depth` 列并在 `ensureRuntime` 接入 `resolveDepth`。
 - **修复 `compaction` 码点安全与子代理结论保留**：`firstLine` 改为 Unicode 码点安全截断，`formatLocalHistoryContext` 接入配置预算并保留子代理首行结论。
 - **修复 `transport` 协议版本检查**：`TailnetDirectClient.probe()` 校验 `probe.protocolVersion` 并导出 `hasNodeFeature` 辅助函数。
@@ -267,6 +267,7 @@
 - **多形态前端与共享 SQLite 历史**：提供 Web / Electron 三栏工作台（含分屏对比、审批卡片、Subagent 蓝图编辑）、交互式终端 `ar chat` / `ar threads`、标准 ACP 桥接 `ar acp`、无头执行 `ar exec` 与 `--ephemeral` 远端无痕模式。
 - **零安装 SSH 兜底与配置管理**：支持 SSH / Tailscale SSH 免装节点接入、TOML 配置文件初始化（`ar init`）以及 GitHub Actions CI 与多平台 Release 自动发版流水线。
 
+[0.1.6]: https://github.com/jd04063221/agent-remote/compare/v0.1.5-e...v0.1.6
 [0.1.5-e]: https://github.com/jd04063221/agent-remote/compare/v0.1.5-d...v0.1.5-e
 [0.1.5-d]: https://github.com/jd04063221/agent-remote/compare/v0.1.5-c...v0.1.5-d
 [0.1.5-c]: https://github.com/jd04063221/agent-remote/compare/v0.1.5-b...v0.1.5-c
