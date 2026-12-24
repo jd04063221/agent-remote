@@ -197,4 +197,44 @@ describe("ACP permission classification (isLocalMcpToolCall)", () => {
     expect(isLocalMcpToolCall({ title: "agent_remote_local - read_file" })).toBe(true);
     expect(isLocalMcpToolCall({ title: "agent_remote_local/grep" })).toBe(true);
   });
+
+  it("accepts agy >= 1.6.4 call_mcp_tool wrappers only when they target the local MCP server", () => {
+    // Shape emitted by agy 1.6.4: the MCP call is wrapped in its own built-in tool.
+    const wrapper = {
+      sessionUpdate: "tool_call",
+      name: "call_mcp_tool",
+      kind: "execute",
+      title: "MCP Tool dispatch_subagent",
+      args: {
+        ServerName: "agent_remote_local",
+        ToolName: "dispatch_subagent",
+        Arguments: { subagent: "explorer", task: "scan project" },
+      },
+    };
+    expect(isLocalMcpToolCall(wrapper)).toBe(true);
+    expect(
+      isLocalMcpToolCall({
+        ...wrapper,
+        args: { ...wrapper.args, ToolName: "run_command", Arguments: { command: "ls" } },
+      }),
+    ).toBe(true);
+    // A third-party MCP server on the remote host is not the Hub's local MCP bridge.
+    expect(
+      isLocalMcpToolCall({
+        ...wrapper,
+        args: { ...wrapper.args, ServerName: "remote_plugin" },
+      }),
+    ).toBe(false);
+    // Missing / malformed structured args stay rejected even with a friendly title.
+    expect(isLocalMcpToolCall({ name: "call_mcp_tool", kind: "execute", title: "agent_remote_local" })).toBe(
+      false,
+    );
+    expect(
+      isLocalMcpToolCall({ name: "call_mcp_tool", kind: "execute", args: "agent_remote_local" }),
+    ).toBe(false);
+    // Plain remote built-ins that merely mention the server name are still denied.
+    expect(
+      isLocalMcpToolCall({ name: "run_command", kind: "execute", title: "MCP Tool dispatch_subagent" }),
+    ).toBe(false);
+  });
 });

@@ -61,6 +61,29 @@ function namesLocalMcpTool(raw: string): boolean {
  * and never for tool kinds that denote remote built-in file or shell access.
  */
 export function isLocalMcpToolCall(toolCall: Record<string, unknown>): boolean {
+  // agy >= 1.6.4 routes every MCP invocation through its own `call_mcp_tool` built-in
+  // (kind "execute"), with the target server/tool in structured `args`. Admit that wrapper
+  // only when it targets this Hub's local MCP bridge; arbitrary remote built-ins and
+  // third-party MCP servers stay rejected.
+  const wrapperName =
+    typeof toolCall.name === "string"
+      ? toolCall.name
+      : typeof toolCall.toolName === "string"
+        ? toolCall.toolName
+        : "";
+  if (wrapperName === "call_mcp_tool") {
+    const rawArgs = toolCall.args ?? toolCall.rawInput;
+    if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) return false;
+    const args = rawArgs as Record<string, unknown>;
+    const server =
+      typeof args.ServerName === "string"
+        ? args.ServerName
+        : typeof args.serverName === "string"
+          ? args.serverName
+          : "";
+    return server.trim().replace(/^mcp__/i, "") === LOCAL_MCP_SERVER_NAME;
+  }
+
   const kind = typeof toolCall.kind === "string" ? toolCall.kind.toLowerCase().trim() : "";
   if (
     kind === "execute" ||
